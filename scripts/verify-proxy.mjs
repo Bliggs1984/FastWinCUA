@@ -273,10 +273,16 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   if (fg.hwnd !== 0) assert.ok(fg.pid > 0, "foreground pid should be > 0 when a window is foreground");
   // AUMID cache (shell:AppsFolder + App Execution Aliases): the three Win11 inbox packaged apps resolve.
   assert.equal(replies.get(3).ready, true, "AUMID cache not built within 8 s");
-  assert.match(String(replies.get(3).aumid), /^Microsoft\.WindowsCalculator_\w+!App$/, "calc -> Calculator AUMID");
-  assert.match(String(replies.get(4).aumid), /^Microsoft\.WindowsNotepad_\w+!App$/, "notepad -> Notepad AUMID");
-  assert.match(String(replies.get(5).aumid), /^Microsoft\.Paint_\w+!App$/, "mspaint -> Paint AUMID");
-  assert.match(String(replies.get(6).aumid), /^Microsoft\.Paint_\w+!App$/, "Paint (display name) -> Paint AUMID");
+  // Windows Server (CI runners) ships none of these apps, so there a missing app may resolve to null.
+  const inbox = (id, re, msg) => {
+    const a = replies.get(id).aumid;
+    if (a === null && process.env.CI) return;
+    assert.match(String(a), re, msg);
+  };
+  inbox(3, /^Microsoft\.WindowsCalculator_\w+!App$/, "calc -> Calculator AUMID");
+  inbox(4, /^Microsoft\.WindowsNotepad_\w+!App$/, "notepad -> Notepad AUMID");
+  inbox(5, /^Microsoft\.Paint_\w+!App$/, "mspaint -> Paint AUMID");
+  inbox(6, /^Microsoft\.Paint_\w+!App$/, "Paint (display name) -> Paint AUMID");
   assert.equal(replies.get(7).aumid, null, "an explicit exe path never resolves to an AUMID");
   assert.equal(replies.get(7).why, "path");
   // Build stamp (plan step 3): the exe's baked source hash must match native/fastwincua-win.cs (stale exe = fail).
