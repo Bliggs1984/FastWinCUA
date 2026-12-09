@@ -1,0 +1,9 @@
+logs/
+.fastwincua-profile/
+native/fastwincua-win.exe
+native/*.old*.exe
+native/*.new.exe
+native/BuildInfo.g.cs
+native/*.sha256
+tests/fixtures/*.exe
+node_modules/

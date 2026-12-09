@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build native worker
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1
+      - name: Worker self-test
+        run: native/fastwincua-win.exe --selftest
+      - name: Verify (schemas, privacy rules, worker)
+        run: node scripts/verify-proxy.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastwincua-win
+          path: native/fastwincua-win.exe
+      - name: Attach exe to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (Get-FileHash native/fastwincua-win.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii native/fastwincua-win.exe.sha256
+          gh release create "$env:TAG" native/fastwincua-win.exe native/fastwincua-win.exe.sha256 --title "$env:TAG" --generate-notes

@@ -1,0 +1,15 @@
+{
+  "name": "fastwincua",
+  "version": "0.1.0",
+  "description": "Fast background computer use on Windows for AI agents (MCP server).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "os": ["win32"],
+  "scripts": {
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1",
+    "start": "node native/fastwincua-mcp.mjs",
+    "verify": "node scripts/verify-proxy.mjs"
+  }
+}
