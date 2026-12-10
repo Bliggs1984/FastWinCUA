@@ -3645,7 +3645,8 @@ namespace FastWinCua
             };
             ReadCommands(new StringReader(input), overlay, queue);
             bool drained = consumer.Join(3000);
-            add("overlay: reader posts the point while a slow command runs", true, pointMs >= 0 && pointMs < 150 && slowDoneMs >= 250);
+            // Ordering, not a wall-clock bound: slow CI runners (JIT, cold start) can take >150 ms to read the first line.
+            add("overlay: reader posts the point while a slow command runs", true, pointMs >= 0 && slowDoneMs >= 250 && pointMs < slowDoneMs);
             add("overlay: commands keep their order; overlay lines are not queued", true,
                 drained && string.Join(",", order) == "slow,type,fast");
             add("overlay: point parsed, malformed overlay line dropped", true, string.Join(";", points) == "-500,321");
