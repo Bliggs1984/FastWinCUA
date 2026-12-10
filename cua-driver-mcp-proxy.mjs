@@ -10,10 +10,10 @@
  *   appears AND its address bar shows the random `:~:fwc=` marker added to the launch URL;
  *   never hijacks user windows or minimized windows (`x=-32000`).
  * - Verified navigation & fresh non-monotonic polling: rejects driver `isError`, tracks
- *   latest valid text (never monotonic max), fails loudly if parking/launch fails.
+ *   latest valid text (never monotonic max), fails loudly if launch fails. Never moves windows.
  * - Zero-cost default: uses <1 ms local triage & chunk ranking (free); TypeSafe Jev is
  *   strictly opt-in (`use_jev: true`) with full-payload privacy blocklisting.
- * - Adds `fast_app_open`: 1-call background launch/find + optional park (machine setting) + lean UIA tree
+ * - Adds `fast_app_open`: 1-call background launch/find (window not moved) + lean UIA tree
  *   for ANY Windows desktop app (Notepad, Calculator, Settings, Resolve, Electron, etc.).
  * - Protocol hygiene: serialized composite mutex, `notifications/cancelled` AbortController,
  *   drops late internal `__cua_proxy_*` replies, strips `progressToken` from forwarded `_meta`,
@@ -33,14 +33,10 @@ import {
   TOTAL_BUDGET_BYTES,
   curateTools,
 } from "./lib/schema-curate.mjs";
-import { loadAgentDisplay } from "./lib/agent-display.mjs";
 import { initPick, step as pickStep, provenPidOf, createdByCall, timeoutRestoreAllowed } from "./lib/launch-pick.mjs";
 
-// Parking is a per-machine opt-in (lib/agent-display.mjs). With no park_frame configured the proxy
-// never moves windows and makes no monitor assumptions.
-const AGENT_DISPLAY = loadAgentDisplay();
-const PARK_FRAME = AGENT_DISPLAY.frame;
-for (const w of AGENT_DISPLAY.warnings || []) console.error(`[cua-driver-proxy] agent display config: ${w}`);
+// The proxy never moves windows and makes no monitor assumptions: windows open where Windows places them. An agent
+// that wants a window on a given screen calls set_window_frame itself.
 import {
   isBlankOrNtp,
   isBrowserErrorPage,
@@ -330,24 +326,6 @@ function isMinimizedOrOffscreen(win) {
   return false;
 }
 
-function boundsOf(win) {
-  return win?.bounds || win?.frame || null;
-}
-
-// A window counts as parked when its CENTRE lies inside the configured park frame (a window merely
-// poking a few pixels into the frame does not count). Returns null when the bounds (or the frame) are unknown.
-function centreInParkFrame(b) {
-  if (!b || !PARK_FRAME) return null;
-  const left = b.x ?? b.left;
-  const top = b.y ?? b.top;
-  const width = b.width ?? ((b.right ?? NaN) - (b.left ?? NaN));
-  const height = b.height ?? ((b.bottom ?? NaN) - (b.top ?? NaN));
-  if (![left, top, width, height].every(Number.isFinite)) return null;
-  const cx = left + width / 2;
-  const cy = top + height / 2;
-  return cx >= PARK_FRAME.x && cx < PARK_FRAME.x + PARK_FRAME.width && cy >= PARK_FRAME.y && cy < PARK_FRAME.y + PARK_FRAME.height;
-}
-
 // Ownership marker for fast_web_open. It rides in the URL's *fragment directive* (`:~:`), which
 // Chromium/Edge keep in the address bar but strip from the page's own `location`, so the page,
 // its hash router and its server never see it; an unknown directive like `fwc=` is ignored.
@@ -402,54 +380,6 @@ function findTokenByPattern(uiaRes, regex) {
     }
   }
   return null;
-}
-
-async function parkWindow(pid, windowId, callOpts, session) {
-  if (!PARK_FRAME) return { ok: false, bounds: null, error: "no park_frame configured" };
-  const frameArgs = {
-    pid,
-    window_id: windowId,
-    x: PARK_FRAME.x,
-    y: PARK_FRAME.y,
-    width: PARK_FRAME.width,
-    height: PARK_FRAME.height,
-    ...(session ? { session } : {}),
-  };
-
-  let res = await callDriverTool("set_window_frame", frameArgs, callOpts).catch((e) => ({
-    isError: true,
-    content: [{ type: "text", text: e.message }],
-  }));
-
-  if (res?.isError && /maximized/i.test(extractTextFromMcpResult(res))) {
-    const restState = await callDriverTool(
-      "get_window_state",
-      { pid, window_id: windowId, include_screenshot: false, query: "Restore", max_elements: 25, max_depth: 5, ...(session ? { session } : {}) },
-      callOpts
-    ).catch(() => null);
-    const restTok = findTokenByPattern(restState, /Button\s+"Restore"/i);
-    if (restTok) {
-      await callDriverTool(
-        "click",
-        { pid, window_id: windowId, element_token: restTok, delivery_mode: "background", ...(session ? { session } : {}) },
-        callOpts
-      ).catch(() => null);
-      await sleep(100, callOpts.signal);
-      res = await callDriverTool("set_window_frame", frameArgs, callOpts).catch((e) => ({
-        isError: true,
-        content: [{ type: "text", text: e.message }],
-      }));
-    }
-  }
-
-  // Verify the window actually landed in the park frame (window centre inside it, not minimized).
-  // Unknown bounds are still accepted, as before (list_windows did not report a frame).
-  const checkRes = await callDriverTool("list_windows", { pid, ...(session ? { session } : {}) }, callOpts).catch(() => null);
-  const win = extractWindows(checkRes).find((w) => w.window_id === windowId);
-  const b = boundsOf(win);
-  const centre = centreInParkFrame(b);
-  const inFrame = Boolean(win && !isMinimizedOrOffscreen(win) && centre !== false);
-  return { ok: !res?.isError && inFrame, bounds: b || null, error: res?.isError ? extractTextFromMcpResult(res) : null };
 }
 
 // Close a proxy-owned window and verify it is gone. Returns true only when verified closed.
@@ -552,9 +482,6 @@ async function handleFastWebOpen(args, meta, signal) {
         "--new-window",
         "--disable-features=Translate",
         "--mute-audio",
-        ...(PARK_FRAME
-          ? [`--window-position=${PARK_FRAME.x},${PARK_FRAME.y}`, `--window-size=${PARK_FRAME.width},${PARK_FRAME.height}`]
-          : []),
         launchUrl,
       ]);
     } catch (err) {
@@ -572,7 +499,6 @@ async function handleFastWebOpen(args, meta, signal) {
     let pid = null;
     let windowId = null;
     let winTitle = "";
-    let winBounds = null;
     let ambiguous = null;
     const listNewCandidates = async () => {
       const afterRes = await callDriverTool("list_windows", { app: "msedge", ...(session ? { session } : {}) }, callOpts);
@@ -603,7 +529,6 @@ async function handleFastWebOpen(args, meta, signal) {
         pid = added.pid;
         windowId = added.window_id;
         winTitle = added.title || "";
-        winBounds = added.bounds || added.frame || null;
       }
     }
     phases.find_window_ms = Math.round(performance.now() - tFind0);
@@ -683,31 +608,7 @@ async function handleFastWebOpen(args, meta, signal) {
     // The user's running Edge activates new windows; give focus straight back if our window took it.
     const focusRestored = await giveFocusBack(fgBefore, windowId);
 
-    // 4. When a park frame is configured, verify/park the window there; fail loudly if it cannot be parked.
-    if (PARK_FRAME && (centreInParkFrame(winBounds) !== true || isMinimizedOrOffscreen({ bounds: winBounds }))) {
-      const tPark0 = performance.now();
-      const parked = await parkWindow(pid, windowId, callOpts, session);
-      phases.park_ms = Math.round(performance.now() - tPark0);
-      if (!parked.ok) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: false,
-                error: `Failed to park Edge window ${windowId} in the configured park frame: ${parked.error || "its centre stayed outside the frame"}`,
-                pid,
-                window_id: windowId,
-                phases_ms: phases,
-              }),
-            },
-          ],
-        };
-      }
-    }
-
-    // Sample foreground after the window appeared/parked (resolved later; does not block).
+    // Sample foreground after the window appeared (resolved later; does not block).
     const fgAfterP = getForegroundHwnd();
 
     // Close prior proxy-owned Edge window cleanly in background (never touches user windows).
@@ -1016,8 +917,6 @@ async function handleFastAppOpen(args, meta, signal) {
       path: exePath,
       aumid,
       args: cliArgs = [],
-      park = true,
-      park_existing = false,
       reuse_existing = true,
       query,
       session,
@@ -1217,20 +1116,7 @@ async function handleFastAppOpen(args, meta, signal) {
       focusRestored = await giveFocusBack(fgBefore, target.window_id);
     }
 
-    // 3. Park in the configured frame (machine opt-in) if requested and its centre is not already there — only windows
-    // with launch ownership proof (ownedByLaunch), unless caller opts in with `park_existing:true`.
-    // Never moves user windows, unproven hand-off windows or restored-from-minimized windows by default.
-    let parked = null;
-    if (PARK_FRAME && park && (ownedByLaunch || park_existing === true)) {
-      if (centreInParkFrame(boundsOf(target)) !== true) {
-        const tPark0 = performance.now();
-        const pr = await parkWindow(target.pid, target.window_id, callOpts, session);
-        parked = pr.ok;
-        phases.park_ms = Math.round(performance.now() - tPark0);
-      }
-    }
-
-    // Re-check foreground after parking; if the launched window stole focus late (or during unmaximize),
+    // Re-check foreground; if the launched window stole focus late,
     // restore focus once more before recording final `focus_changed`.
     let fgAfter = await getForegroundHwnd();
     if (ownedByLaunch && target?.window_id && fgAfter === target.window_id && fgBefore && fgBefore !== target.window_id) {
@@ -1273,7 +1159,6 @@ async function handleFastAppOpen(args, meta, signal) {
       window_created: windowCreated,
       ...(launched ? { ownership_proven: ownershipProven, owned: ownedByLaunch } : {}),
       ...(launched && !ownedByLaunch && focus_changed ? { focus_note: "unrestored: launch ownership unproven" } : {}),
-      ...(parked !== null ? { parked } : {}),
       focus_changed,
       focus_restored: focusRestored,
       phases_ms: phases,

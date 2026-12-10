@@ -2,9 +2,9 @@
  * Zero-dependency Node 24 Chrome DevTools Protocol (CDP) client for FastWinCUA (web engine v2).
  *
  * Runs ONE isolated, signed-out Edge/Chrome profile (`.fastwincua-profile`), launched with our native
- * Win32 SW_SHOWNOACTIVATE launcher (`fastwincua-win.exe --launch-bg`). Its windows are parked in the
- * machine's agent park frame (lib/agent-display.mjs) when one is configured; otherwise they open where
- * Windows puts them (still without activation) and are never moved.
+ * Win32 SW_SHOWNOACTIVATE launcher (`fastwincua-win.exe --launch-bg`). Its windows open where Windows puts them
+ * (still without activation) and are never moved, unless web_open passes `monitor`: then the tab's window goes
+ * into this agent's slot of that monitor's work area (lib/agent-display.mjs monitorSlice).
  * - Never uses the personal Edge profile. Refuses to run if Edge policy overrides the profile
  *   folder, or if Edge signs the isolated profile into a Microsoft account.
  * - Shared across MCP server processes: a second session attaches to the running browser via
@@ -22,13 +22,16 @@ import crypto from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isBlankOrNtp, isBrowserErrorUrl, localRankItems, localTriagePage, splitCandidateChunks } from "../lib/triage-local.mjs";
-import { loadAgentDisplay } from "../lib/agent-display.mjs";
 import { checkUploadPath } from "../lib/upload-guard.mjs";
+import { given, KEY_MAP, MOD_ALT, MOD_CTRL, MOD_META, MOUSE_BUTTONS, parseModifiers, parseKeyChord, isClipboardChord } from "./cdp-keys.mjs";
+import { pageSnapshot, pageState, pageLocate, pageFocus, pageEnsureCleared, pageSelect, pageFileInput, pageWait, pageScrollState, pageScrollBy, pageSuppressContextMenu, pageExpr } from "./cdp-page.mjs";
+import { CdpSession } from "./cdp-session.mjs";
 
-// The configured park frame ({x, y, width, height} in virtual-screen px), or null: then nothing is moved.
-const parkFrame = () => loadAgentDisplay().frame;
-// A window counts as parked when it is not minimised and its centre lies inside the park frame.
-const inFrame = (b, f) => Boolean(b && f && b.windowState !== "minimized" && b.left + b.width / 2 >= f.x && b.left + b.width / 2 < f.x + f.width && b.top + b.height / 2 >= f.y && b.top + b.height / 2 < f.y + f.height);
+// A slice is {x, y, width, height} in virtual-screen px.
+// A window counts as placed when it is not minimised and lies inside the slice (8 px slack). Containment, not
+// centre: a window filling the whole frame has its centre on the slice boundary (swarm plan step 4).
+const inFrame = (b, f) => Boolean(b && f && b.windowState !== "minimized" && b.left >= f.x - 8 && b.top >= f.y - 8 &&
+  b.left + b.width <= f.x + f.width + 8 && b.top + b.height <= f.y + f.height + 8);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NATIVE_WIN_EXE = path.join(__dirname, "fastwincua-win.exe");
@@ -62,7 +65,6 @@ const clamp = (v, lo, hi, dflt) => {
   const n = Number(v);
   return Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : dflt));
 };
-const given = (v) => v !== undefined && v !== null && v !== "";
 
 function resolveBrowserExe() {
   if (fs.existsSync(EDGE_EXE)) return EDGE_EXE;
@@ -177,744 +179,6 @@ async function acquireDirLock(lockDir, maxWaitMs) {
     await sleep(25);
   }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Keys for web_act `press`: CDP needs a code, virtual key and (for printable keys) text to fire native behaviour.
-// ---------------------------------------------------------------------------------------------
-
-const KEY_MAP = {
-  enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
-  return: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
-  tab: { key: "Tab", code: "Tab", vk: 9 },
-  escape: { key: "Escape", code: "Escape", vk: 27 },
-  esc: { key: "Escape", code: "Escape", vk: 27 },
-  backspace: { key: "Backspace", code: "Backspace", vk: 8 },
-  delete: { key: "Delete", code: "Delete", vk: 46 },
-  del: { key: "Delete", code: "Delete", vk: 46 },
-  insert: { key: "Insert", code: "Insert", vk: 45 },
-  space: { key: " ", code: "Space", vk: 32, text: " " },
-  arrowup: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
-  up: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
-  arrowdown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
-  down: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
-  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
-  left: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
-  arrowright: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
-  right: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
-  pageup: { key: "PageUp", code: "PageUp", vk: 33 },
-  pagedown: { key: "PageDown", code: "PageDown", vk: 34 },
-  home: { key: "Home", code: "Home", vk: 36 },
-  end: { key: "End", code: "End", vk: 35 },
-};
-
-const PUNCT_KEYS = {
-  "-": { code: "Minus", vk: 189 },
-  "=": { code: "Equal", vk: 187 },
-  ",": { code: "Comma", vk: 188 },
-  ".": { code: "Period", vk: 190 },
-  "/": { code: "Slash", vk: 191 },
-  ";": { code: "Semicolon", vk: 186 },
-  "'": { code: "Quote", vk: 222 },
-  "[": { code: "BracketLeft", vk: 219 },
-  "]": { code: "BracketRight", vk: 221 },
-  "\\": { code: "Backslash", vk: 220 },
-  "`": { code: "Backquote", vk: 192 },
-};
-
-// CDP `modifiers` bitmask.
-const MOD_ALT = 1;
-const MOD_CTRL = 2;
-const MOD_META = 4;
-const MOD_SHIFT = 8;
-const MOD_BITS = { alt: MOD_ALT, option: MOD_ALT, ctrl: MOD_CTRL, control: MOD_CTRL, meta: MOD_META, cmd: MOD_META, command: MOD_META, win: MOD_META, super: MOD_META, shift: MOD_SHIFT };
-const MOD_NAMES = [[MOD_CTRL, "Ctrl"], [MOD_ALT, "Alt"], [MOD_SHIFT, "Shift"], [MOD_META, "Meta"]];
-const MOUSE_BUTTONS = { left: 1, right: 2, middle: 4 };
-const SUPPORTED_KEYS =
-  "Enter, Tab, Escape, Backspace, Delete, Insert, Space, arrows, PageUp/Down, Home, End, F1-F12, a-z, 0-9, punctuation, with Ctrl/Alt/Shift/Meta chords like Ctrl+A or Shift+Tab";
-
-function parseModifiers(value) {
-  if (!given(value)) return { mods: 0 };
-  const parts = Array.isArray(value) ? value : String(value).split("+");
-  let mods = 0;
-  for (const p of parts) {
-    const bit = MOD_BITS[String(p).trim().toLowerCase()];
-    if (!bit) return { error: `unknown modifier '${p}' (use Ctrl, Alt, Shift, Meta)` };
-    mods |= bit;
-  }
-  return { mods };
-}
-
-// "Enter", "Ctrl+A", "Ctrl+Shift+Z", "Shift+Tab", "F5", "a", "7" -> { mods, k, label } or { error }.
-function parseKeyChord(name) {
-  const raw = String(name ?? "").trim();
-  const unsupported = { error: `Unsupported key '${raw}'. Supported: ${SUPPORTED_KEYS}` };
-  if (!raw) return unsupported;
-  let parts;
-  if (raw === "+") parts = ["+"];
-  else if (raw.endsWith("++")) parts = [...raw.slice(0, -2).split("+"), "+"];
-  else parts = raw.split("+");
-  parts = parts.map((p) => p.trim());
-  const keyName = parts.pop();
-  if (!keyName) return unsupported;
-  let mods = 0;
-  for (const p of parts) {
-    const bit = MOD_BITS[p.toLowerCase()];
-    if (!bit) return unsupported;
-    mods |= bit;
-  }
-
-  const lower = keyName.toLowerCase();
-  let k = KEY_MAP[lower] || null;
-  let fn;
-  if (!k && (fn = /^f(\d{1,2})$/.exec(lower)) && Number(fn[1]) >= 1 && Number(fn[1]) <= 12) {
-    k = { key: `F${Number(fn[1])}`, code: `F${Number(fn[1])}`, vk: 111 + Number(fn[1]) };
-  }
-  if (!k && /^[a-z]$/.test(lower)) {
-    const ch = mods & MOD_SHIFT ? lower.toUpperCase() : lower;
-    k = { key: ch, code: `Key${lower.toUpperCase()}`, vk: lower.toUpperCase().charCodeAt(0), text: ch };
-  }
-  if (!k && /^[0-9]$/.test(lower)) {
-    k = { key: lower, code: `Digit${lower}`, vk: 48 + Number(lower), ...(mods & MOD_SHIFT ? {} : { text: lower }) };
-  }
-  if (!k && keyName === "+") k = { key: "+", code: "Equal", vk: 187, text: "+" };
-  if (!k && PUNCT_KEYS[keyName]) k = { key: keyName, ...PUNCT_KEYS[keyName], ...(mods & MOD_SHIFT ? {} : { text: keyName }) };
-  if (!k) return unsupported;
-
-  const pretty = k.key === " " ? "Space" : k.key.length === 1 ? k.key.toUpperCase() : k.key;
-  const label = mods ? [...MOD_NAMES.filter(([bit]) => mods & bit).map(([, n]) => n), pretty].join("+") : k.key === " " ? "Space" : k.key;
-  return { mods, k, label, lower };
-}
-
-// Ctrl+C / Ctrl+X / Ctrl+V (and the Insert/Delete variants) go through the user's real system clipboard.
-function isClipboardChord({ mods, lower }) {
-  if (mods & MOD_CTRL && !(mods & MOD_ALT) && ["c", "x", "v"].includes(lower)) return true;
-  if (lower === "insert" && mods & (MOD_CTRL | MOD_SHIFT)) return true;
-  return lower === "delete" && mods === MOD_SHIFT;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Page-side code. These functions are never called in Node: they are stringified and evaluated in
-// the page as `fn(H, args)`, where H is the object pageHelpers() returns. Nothing is left on `window`.
-// ---------------------------------------------------------------------------------------------
-
-function pageHelpers() {
-  const MAX_DEPTH = 4; // nesting of open shadow roots / same-origin iframes we follow
-  const INTERACTIVE =
-    "a,button,input,textarea,select,summary,[role=button],[role=link],[role=textbox],[role=searchbox],[role=tab],[role=option],[role=menuitem],[role=checkbox],[role=radio],[role=switch],[role=combobox],[contenteditable=true]";
-  const CLICKABLE = INTERACTIVE + ",label";
-  const EDITABLE = "input:not([type=hidden]),textarea,[contenteditable=true],[contenteditable=''],[role=textbox],[role=searchbox],[role=combobox]";
-
-  const squash = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
-  const attr = (el, name) => (el.getAttribute && el.getAttribute(name)) || "";
-  const winOf = (node) => (node.nodeType === 9 ? node.defaultView : node.ownerDocument && node.ownerDocument.defaultView) || window;
-  const isFrame = (el) => el.localName === "iframe" || el.localName === "frame";
-  const frameDoc = (el) => {
-    try {
-      const d = el.contentDocument;
-      return d && d.documentElement ? d : null;
-    } catch (e) {
-      return null; // cross-origin
-    }
-  };
-  // Where a frame's own viewport starts inside its parent's viewport (border and padding included).
-  const frameInset = (fe) => {
-    const r = fe.getBoundingClientRect();
-    const cs = winOf(fe).getComputedStyle(fe);
-    return {
-      left: r.left + fe.clientLeft + (parseFloat(cs.paddingLeft) || 0),
-      top: r.top + fe.clientTop + (parseFloat(cs.paddingTop) || 0),
-      width: r.width,
-      height: r.height,
-    };
-  };
-  // Shadow-including "a contains b".
-  const incl = (a, b) => {
-    for (let n = b; n; n = n.parentNode || n.host) if (n === a) return true;
-    return false;
-  };
-
-  // Every tree we can see into: the document, open shadow roots, same-origin iframe documents.
-  const roots = () => {
-    const out = [];
-    const walk = (root, depth) => {
-      out.push(root);
-      if (depth >= MAX_DEPTH) return;
-      const all = root.querySelectorAll("*");
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
-        if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
-        else if (isFrame(el)) {
-          const d = frameDoc(el);
-          if (d) walk(d, depth + 1);
-        }
-      }
-    };
-    walk(document, 0);
-    return out;
-  };
-  // The main document first (fast path), then shadow roots and frames. Throws on an invalid selector.
-  const deepQuery = (sel) => {
-    const hit = document.querySelector(sel);
-    if (hit) return hit;
-    const rs = roots();
-    for (let i = 1; i < rs.length; i++) {
-      const el = rs[i].querySelector(sel);
-      if (el) return el;
-    }
-    return null;
-  };
-  const deepQueryAll = (sel) => {
-    const out = [];
-    const rs = roots();
-    for (let i = 0; i < rs.length; i++) {
-      const list = rs[i].querySelectorAll(sel);
-      for (let j = 0; j < list.length; j++) out.push(list[j]);
-    }
-    return out;
-  };
-
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) return false;
-    const cs = winOf(el).getComputedStyle(el);
-    return cs.display !== "none" && cs.visibility !== "hidden" && cs.visibility !== "collapse";
-  };
-
-  // Names a form field goes by: aria-label, <label>, aria-labelledby, placeholder, title, name, id.
-  const fieldLabels = (el) => {
-    const out = [attr(el, "aria-label")];
-    if (el.labels) for (let i = 0; i < el.labels.length; i++) out.push(el.labels[i].innerText);
-    const by = attr(el, "aria-labelledby");
-    if (by) {
-      const root = el.getRootNode();
-      for (const id of by.split(/\s+/)) {
-        const n = root.getElementById ? root.getElementById(id) : null;
-        if (n) out.push(n.innerText);
-      }
-    }
-    out.push(el.placeholder, el.title, attr(el, "name"), el.id);
-    return out.map(squash).filter(Boolean);
-  };
-  const label = (el) => {
-    const tag = el.localName;
-    const type = String(el.type || "").toLowerCase();
-    if (tag === "input" && (type === "submit" || type === "button" || type === "reset")) return squash(el.value || attr(el, "aria-label") || el.title || type);
-    if (tag === "input" && type === "image") return squash(el.alt || attr(el, "aria-label") || el.title);
-    if (tag === "input" || tag === "select" || tag === "textarea") return fieldLabels(el)[0] || "";
-    const role = attr(el, "role");
-    if (el.isContentEditable || role === "textbox" || role === "searchbox" || role === "combobox") {
-      const named = fieldLabels(el)[0];
-      if (named) return named;
-    }
-    let s = squash(el.innerText);
-    if (!s) s = squash(attr(el, "aria-label") || el.title);
-    if (!s && el.querySelector) {
-      const pic = el.querySelector("img[alt],svg[aria-label],[aria-label]");
-      if (pic) s = squash(pic.getAttribute("alt") || pic.getAttribute("aria-label"));
-    }
-    return s || fieldLabels(el)[0] || "";
-  };
-
-  // mode: "click" (anything clickable), "edit" (text fields), "select" (<select>), "file" (file inputs).
-  const findByText = (text, mode) => {
-    const want = squash(text).toLowerCase();
-    if (!want) return null;
-    const sel = mode === "edit" ? EDITABLE : mode === "select" ? "select" : mode === "file" ? "input[type=file]" : CLICKABLE;
-    const els = deepQueryAll(sel);
-    let partial = null;
-    for (let i = 0; i < els.length; i++) {
-      const el = els[i];
-      // Visibility first: a hidden twin (mobile nav, collapsed menu) must never shadow the visible control.
-      if (mode !== "file" && !visible(el)) continue;
-      let names;
-      if (mode === "click") {
-        const tag = el.localName;
-        // A value names a button, never a text field: clicking "Electro" must not hit the box the user typed it into.
-        const valueNames = tag === "button" || (tag === "input" && /^(submit|button|reset)$/i.test(el.type || ""));
-        names = [label(el), squash(attr(el, "aria-label")), squash(el.title), valueNames ? squash(el.value) : ""];
-      } else {
-        names = fieldLabels(el);
-      }
-      let exact = false;
-      let part = false;
-      for (let j = 0; j < names.length; j++) {
-        const n = names[j].toLowerCase();
-        if (!n) continue;
-        if (n === want) { exact = true; break; }
-        if (n.includes(want)) part = true;
-      }
-      if (exact) return el;
-      if (part && !partial) partial = el;
-    }
-    return partial;
-  };
-
-  const find = (t) => {
-    if (!t) return null;
-    if (t.kind === "ref") return deepQuery('[data-fwc-ref="' + t.ref + '"]');
-    if (t.kind === "legacy_index") return deepQuery('[data-fwc-i="' + t.index + '"]');
-    if (t.kind === "selector") return deepQuery(t.selector);
-    if (t.kind === "text") return findByText(t.text, t.mode || "click");
-    return null;
-  };
-
-  const describe = (el) => (el.localName + (el.id ? "#" + el.id : "") + " " + squash(el.innerText).slice(0, 40)).trim();
-
-  // Click point for an element, in top-level viewport coordinates, plus whether it is really on top there.
-  const point = (el) => {
-    let b = el.getBoundingClientRect();
-    if ((b.width === 0 || b.height === 0) && el.firstElementChild) b = el.firstElementChild.getBoundingClientRect();
-    if (b.width === 0 || b.height === 0) return { zero_size: true };
-    // A wrapped inline link is several line boxes: aim at the first real one, not the gap its bounding box covers.
-    const rects = el.getClientRects();
-    for (let i = 0; i < rects.length; i++) {
-      if (rects[i].width > 0 && rects[i].height > 0) { b = rects[i]; break; }
-    }
-    const win = winOf(el);
-    const l = Math.max(b.left, 0), r = Math.min(b.right, win.innerWidth);
-    const t = Math.max(b.top, 0), bt = Math.min(b.bottom, win.innerHeight);
-    const lx = r > l ? (l + r) / 2 : b.left + b.width / 2;
-    const ly = bt > t ? (t + bt) / 2 : b.top + b.height / 2;
-
-    // Occlusion is judged inside the element's own tree (document or shadow root), in its own frame.
-    let cover = null;
-    const root = el.getRootNode();
-    const hit = root && root.elementFromPoint ? root.elementFromPoint(lx, ly) : null;
-    if (!hit) cover = "nothing clickable (the point is outside the visible viewport)";
-    else if (!(incl(el, hit) || incl(hit, el))) {
-      const lab = hit.closest ? hit.closest("label") : null;
-      if (!(lab && lab.control === el)) cover = describe(hit);
-    }
-    // Walk out through enclosing same-origin iframes: add each frame's offset and check the frame is on top.
-    let x = lx, y = ly, w = win, guard = 0;
-    while (w && w !== window && guard++ < 8) {
-      let fe = null;
-      try { fe = w.frameElement; } catch (e) {}
-      if (!fe) break;
-      const ins = frameInset(fe);
-      x += ins.left;
-      y += ins.top;
-      if (!cover) {
-        const froot = fe.getRootNode();
-        const fhit = froot && froot.elementFromPoint ? froot.elementFromPoint(x, y) : null;
-        if (!fhit) cover = "nothing clickable (its iframe is outside the visible viewport)";
-        else if (!(incl(fe, fhit) || incl(fhit, fe))) cover = describe(fhit);
-      }
-      w = winOf(fe);
-    }
-    return { x, y, topmost: !cover, covered_by: cover };
-  };
-
-  // The really focused element: follow focus into shadow roots and same-origin iframes.
-  const deepActive = () => {
-    let a = document.activeElement, guard = 0;
-    while (a && guard++ < 12) {
-      if (a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
-      else if (isFrame(a)) {
-        const d = frameDoc(a);
-        if (d && d.activeElement) a = d.activeElement;
-        else break;
-      } else break;
-    }
-    return a;
-  };
-
-  // The innermost element at a top-level viewport point, looking into shadow roots and same-origin iframes.
-  const deepAt = (x, y) => {
-    let el = document.elementFromPoint(x, y);
-    let lx = x, ly = y, guard = 0;
-    while (el && guard++ < 12) {
-      if (el.shadowRoot) {
-        const inner = el.shadowRoot.elementFromPoint(lx, ly);
-        if (inner && inner !== el && incl(el, inner)) { el = inner; continue; }
-        break;
-      }
-      if (isFrame(el)) {
-        const d = frameDoc(el);
-        if (!d) break;
-        const ins = frameInset(el);
-        const inner = d.elementFromPoint(lx - ins.left, ly - ins.top);
-        if (!inner) break;
-        lx -= ins.left;
-        ly -= ins.top;
-        el = inner;
-        continue;
-      }
-      break;
-    }
-    return el;
-  };
-  // An element and everything it sits inside, innermost first, out through shadow hosts and iframes.
-  const chain = (el) => {
-    const out = [];
-    let n = el, guard = 0;
-    while (n && guard++ < 400) {
-      if (n.nodeType === 1) out.push(n);
-      let next = n.parentNode || n.host || null;
-      if (!next && n.nodeType === 9 && n.defaultView && n.defaultView !== window) {
-        try { next = n.defaultView.frameElement; } catch (e) { next = null; }
-      }
-      n = next;
-    }
-    return out;
-  };
-
-  // Visible text inside this document's open shadow roots, which innerText never reaches: a page rendered inside
-  // Web Components would otherwise read as empty. "" when there are no shadow roots. Each root's text is one
-  // block, in document order of its host. Slotted content is not repeated: it is light DOM, so
-  // document.body.innerText already has it.
-  const shadowText = () => {
-    const SKIP = /^(style|script|template|noscript|link|meta)$/;
-    const blocks = [];
-    const rng = document.createRange();
-    let seen = 0;
-    // innerText of an element that is not rendered returns its raw textContent (CSS source, hidden copy), so only
-    // rendered nodes are read: an element with a box, or the children of a display:contents wrapper (a <slot>).
-    const collect = (nodes, owner, depth) => {
-      let buf = "";
-      let shown = null;
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        if (n.nodeType === 3) {
-          if (!/\S/.test(n.nodeValue)) continue;
-          rng.selectNodeContents(n);
-          if (!rng.getClientRects().length) continue;
-          if (shown === null) shown = getComputedStyle(owner).visibility === "visible";
-          if (shown) buf += n.nodeValue.replace(/\s+/g, " ");
-        } else if (n.nodeType === 1 && !SKIP.test(n.localName)) {
-          if (n.getClientRects().length) {
-            const t = n.innerText;
-            if (!t) continue;
-            if (/^inline/.test(getComputedStyle(n).display)) buf += t;
-            else buf += (buf && !buf.endsWith("\n") ? "\n" : "") + t + "\n";
-          } else if (depth < 6 && getComputedStyle(n).display === "contents") {
-            buf += collect(n.childNodes, n, depth + 1);
-          }
-        }
-      }
-      return buf;
-    };
-    const walk = (root, depth) => {
-      const all = root.querySelectorAll("*");
-      for (let i = 0; i < all.length; i++) {
-        const sr = all[i].shadowRoot;
-        if (!sr || seen >= 4000) continue;
-        seen++;
-        const t = collect(sr.childNodes, all[i], 0).trim();
-        if (t) blocks.push(t);
-        if (depth < 12) walk(sr, depth + 1); // text is cheap: follow nesting deeper than element refs do
-      }
-    };
-    walk(document, 0);
-    return blocks.join("\n");
-  };
-
-  return { MAX_DEPTH, INTERACTIVE, squash, attr, winOf, isFrame, frameDoc, frameInset, incl, roots, deepQuery, deepQueryAll, visible, fieldLabels, label, find, describe, point, deepActive, deepAt, chain, shadowText };
-}
-
-function pageSnapshot(H, a) {
-  let text = ((document.body && document.body.innerText) || "").trim();
-  // innerText stops at shadow boundaries. Without shadow roots this stays exactly document.body.innerText.
-  const shadowText = document.body ? H.shadowText() : "";
-  if (shadowText) text = text ? text + "\n" + shadowText : shadowText;
-  const out = {
-    url: location.href,
-    title: document.title || "",
-    ready_state: document.readyState,
-    stale: a.mark ? window.__fwcMark === a.mark : false,
-    text_chars: text.length,
-    text: text.length > a.max_chars ? text.slice(0, a.max_chars) + (a.marker === false ? "" : "\n…[truncated]") : text,
-    viewport: {
-      width: innerWidth,
-      height: innerHeight,
-      devicePixelRatio: devicePixelRatio,
-      scroll_x: Math.round(scrollX),
-      scroll_y: Math.round(scrollY),
-      page_height: document.documentElement ? document.documentElement.scrollHeight : 0,
-    },
-  };
-  if (a.include_links) {
-    out.links = Array.from(document.querySelectorAll("a[href]"))
-      .map((l) => ({ text: H.squash(l.innerText || l.getAttribute("aria-label")).slice(0, 100), href: l.href }))
-      .filter((l) => l.text.length >= 4 && /^https?:/i.test(l.href))
-      .slice(0, 40);
-  }
-  if (a.include_elements) {
-    const vw = innerWidth, vh = innerHeight;
-    const inView = [];
-    const rest = [];
-    let seq = 0;
-    let total = 0;
-    let frameSeq = 0;
-    let scanned = 0;
-
-    const consider = (el, win, ox, oy, frame) => {
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) return;
-      const index = seq++; // document order over sized candidates: does not shift when the page scrolls
-      const left = r.left + ox, top = r.top + oy;
-      const inV = top < vh && top + r.height > 0 && left < vw && left + r.width > 0 && (!frame || (r.top < win.innerHeight && r.bottom > 0));
-      const bucket = inV ? inView : rest;
-      if (bucket.length >= a.max_elements) { total++; return; }
-      const cs = win.getComputedStyle(el);
-      if (cs.visibility === "hidden" || cs.visibility === "collapse" || cs.display === "none") return;
-      total++;
-      bucket.push({ el, index, inV, frame });
-    };
-
-    const walk = (root, depth, ox, oy, frame, hidden) => {
-      // Stale tags go first, in every tree we can reach, so an old ref can never resolve to a new element.
-      const old = root.querySelectorAll("[data-fwc-ref],[data-fwc-i]");
-      for (let i = 0; i < old.length; i++) {
-        old[i].removeAttribute("data-fwc-ref");
-        old[i].removeAttribute("data-fwc-i");
-      }
-      const win = H.winOf(root);
-      const cand = hidden ? null : new Set(root.querySelectorAll(H.INTERACTIVE));
-      const all = root.querySelectorAll("*");
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
-        if (cand && cand.has(el) && scanned < 6000) {
-          scanned++;
-          consider(el, win, ox, oy, frame);
-        }
-        if (depth >= H.MAX_DEPTH) continue;
-        if (el.shadowRoot) walk(el.shadowRoot, depth + 1, ox, oy, frame, hidden);
-        else if (H.isFrame(el)) {
-          const d = H.frameDoc(el);
-          if (!d) continue;
-          const ins = H.frameInset(el);
-          const shown = !hidden && ins.width > 0 && ins.height > 0;
-          walk(d, depth + 1, ox + ins.left, oy + ins.top, shown ? ++frameSeq : frame, !shown);
-        }
-      }
-    };
-    walk(document, 0, 0, 0, 0, false);
-
-    // In-viewport elements first; whatever room is left goes to the rest of the page.
-    const chosen = inView.concat(rest).slice(0, a.max_elements);
-    out.snapshot_id = a.snap_id;
-    out.element_count = total;
-    out.elements = chosen.map((c) => {
-      const el = c.el;
-      const tag = el.localName;
-      const ref = a.snap_id + ":" + c.index;
-      el.setAttribute("data-fwc-ref", ref);
-      el.setAttribute("data-fwc-i", String(c.index));
-      const o = { ref, index: c.index, tag, role: el.getAttribute("role") || el.type || tag, label: H.label(el).slice(0, 80), in_view: c.inV };
-      if (tag === "input" || tag === "textarea") {
-        const type = String(el.type || "").toLowerCase();
-        if (type === "checkbox" || type === "radio") o.checked = !!el.checked;
-        else if (type === "password") { if (el.value) o.value = "••••"; }
-        else if (type === "file") { if (el.files && el.files.length) o.value = el.files.length + " file(s)"; }
-        else if (el.value) o.value = String(el.value).slice(0, 80);
-      } else if (tag === "select") {
-        o.value = el.value;
-        const so = el.selectedOptions && el.selectedOptions[0];
-        if (so) o.selected = H.squash(so.label || so.text).slice(0, 60);
-        o.options = Array.from(el.options).slice(0, 12).map((op) => H.squash(op.label || op.text).slice(0, 40));
-        if (el.options.length > 12) o.options_total = el.options.length;
-      } else {
-        const ac = el.getAttribute("aria-checked");
-        if (ac !== null) o.checked = ac === "true";
-        if (el.getAttribute("aria-selected") === "true") o.selected = true;
-      }
-      if (el.disabled || el.getAttribute("aria-disabled") === "true") o.disabled = true;
-      if (c.frame) o.frame = c.frame;
-      return o;
-    });
-  }
-  return out;
-}
-
-function pageState() {
-  return { url: location.href, ready_state: document.readyState };
-}
-
-function pageLocate(H, a) {
-  const el = H.find(a.target);
-  if (!el || !el.isConnected) return null;
-  if (a.scroll !== false) {
-    const how = a.scroll === "nearest" ? "nearest" : "center";
-    el.scrollIntoView({ block: how, inline: how, behavior: "instant" });
-  }
-  const p = H.point(el);
-  if (!p.zero_size) {
-    p.tag = el.localName;
-    p.draggable = !!(el.closest && el.closest('[draggable="true"],a[href],img'));
-  }
-  return p;
-}
-
-// Focus the target (or check what already has focus) and describe it for `type`.
-function pageFocus(H, a) {
-  const info = (el) => {
-    const tag = el.localName;
-    const type = String(el.type || "").toLowerCase();
-    const role = H.attr(el, "role");
-    const editable =
-      el.isContentEditable ||
-      tag === "textarea" ||
-      (tag === "input" && !/^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/.test(type)) ||
-      role === "textbox" || role === "searchbox" || role === "combobox";
-    const chars = typeof el.value === "string" ? el.value.length : el.isContentEditable ? (el.textContent || "").length : 0;
-    return { status: "ok", tag, editable, has_content: chars > 0 };
-  };
-  const real = (el) => !!el && el !== el.ownerDocument.body && el !== el.ownerDocument.documentElement;
-  if (!a.target) {
-    const cur = H.deepActive();
-    return real(cur) ? info(cur) : { status: "nofocus" };
-  }
-  const el = H.find(a.target);
-  if (!el || !el.isConnected) return { status: "missing" };
-  if (!a.after_click && typeof el.focus === "function") el.focus();
-  const cur = H.deepActive();
-  if (real(cur) && (cur === el || H.incl(el, cur))) return info(cur);
-  if (!a.after_click) return { status: "unfocused" };
-  // After a real click on the target, focus must be in it: inside it (through shadow roots and iframes), on the
-  // control of a <label> target, or on the editing host that contains it. Anything else is another field.
-  if (real(cur)) {
-    const ctl = el.localName === "label" ? el.control : null;
-    if (H.chain(cur).indexOf(el) >= 0 || (ctl && (cur === ctl || H.incl(ctl, cur))) || (cur.isContentEditable && H.incl(cur, el))) return info(cur);
-  }
-  return { status: "elsewhere", focused: real(cur) ? H.describe(cur) : "" };
-}
-
-// After Ctrl+A + Backspace: confirm the focused field is empty; if a widget swallowed the keys, clear it directly.
-function pageEnsureCleared(H) {
-  const el = H.deepActive();
-  if (!el) return "none";
-  const w = H.winOf(el);
-  if (typeof el.value === "string") {
-    if (!el.value) return "keys";
-    const proto = el.localName === "textarea" ? w.HTMLTextAreaElement : el.localName === "input" ? w.HTMLInputElement : null;
-    const desc = proto ? Object.getOwnPropertyDescriptor(proto.prototype, "value") : null;
-    if (desc && desc.set) desc.set.call(el, "");
-    else el.value = "";
-    el.dispatchEvent(new w.Event("input", { bubbles: true }));
-    return "setter";
-  }
-  if (el.isContentEditable) {
-    if (!(el.textContent || "").length) return "keys";
-    el.ownerDocument.execCommand("selectAll");
-    el.ownerDocument.execCommand("delete");
-    return "command";
-  }
-  return "none";
-}
-
-// Native <select>: choose by value or label through the prototype setter and fire input + change. No OS popup.
-function pageSelect(H, a) {
-  let el = H.find(a.target);
-  if (!el || !el.isConnected) return { status: "missing" };
-  if (el.localName !== "select") {
-    const inner = (el.control && el.control.localName === "select" && el.control) || (el.querySelector && el.querySelector("select"));
-    if (inner) el = inner;
-  }
-  if (el.localName !== "select") {
-    return { error: "target is <" + el.localName + ">, not a native <select>. For a custom dropdown, click it and then click the option." };
-  }
-  if (el.disabled) return { error: "the <select> is disabled" };
-  const opts = Array.from(el.options);
-  const text = (o) => H.squash(o.label || o.text);
-  const byValue = (v) => opts.find((o) => o.value === String(v));
-  const byLabel = (v) => {
-    const want = H.squash(v).toLowerCase();
-    return opts.find((o) => text(o).toLowerCase() === want) || opts.find((o) => want && text(o).toLowerCase().includes(want));
-  };
-  let opt = null;
-  if (a.value != null) opt = byValue(a.value);
-  if (!opt && a.label != null) opt = byLabel(a.label) || byValue(a.label);
-  if (!opt && a.value != null) opt = byLabel(a.value);
-  if (!opt) return { error: "no option matches " + JSON.stringify(a.label != null ? a.label : a.value), options: opts.slice(0, 12).map(text) };
-  if (opt.disabled) return { error: "that option is disabled" };
-  const w = H.winOf(el);
-  if (el.multiple) {
-    if (!a.add) for (const o of opts) o.selected = false;
-    opt.selected = true;
-  } else {
-    const proto = w.HTMLSelectElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, opt.value);
-    if (el.selectedIndex !== opt.index) Object.getOwnPropertyDescriptor(proto, "selectedIndex").set.call(el, opt.index);
-  }
-  el.dispatchEvent(new w.Event("input", { bubbles: true }));
-  el.dispatchEvent(new w.Event("change", { bubbles: true }));
-  return { status: "ok", value: el.value, label: text(opt) };
-}
-
-// Returns the <input type=file> element itself (kept by reference), or a string saying why not.
-function pageFileInput(H, a) {
-  let el = H.find(a.target);
-  if (!el || !el.isConnected) return "no matching <input type=file> on the page";
-  const isFile = (e) => !!e && e.localName === "input" && String(e.type || "").toLowerCase() === "file";
-  if (!isFile(el)) {
-    const inner = (isFile(el.control) && el.control) || (el.querySelector && el.querySelector("input[type=file]"));
-    if (inner) el = inner;
-  }
-  if (!isFile(el)) return "target is <" + el.localName + ">, not an <input type=file>";
-  if (a.count > 1 && !el.multiple) return "this file input accepts one file, got " + a.count;
-  return el;
-}
-
-function pageWait(H, a) {
-  if (a.text) {
-    if (((document.body && document.body.innerText) || "").toLowerCase().includes(a.text)) return true;
-    const rs = H.roots();
-    for (let i = 1; i < rs.length; i++) {
-      const r = rs[i];
-      const t = r.nodeType === 9 ? r.body && r.body.innerText : r.textContent;
-      if (t && t.toLowerCase().includes(a.text)) return true;
-    }
-    return false;
-  }
-  return !!H.deepQuery(a.selector || "body");
-}
-
-// Scroll position of everything under a point (its scrollable ancestors, shadow hosts and frames included).
-function pageScrollState(H, a) {
-  const x = a && a.x != null ? a.x : innerWidth / 2;
-  const y = a && a.y != null ? a.y : innerHeight / 2;
-  let sum = scrollX + scrollY;
-  for (const n of H.chain(H.deepAt(x, y))) {
-    sum += n.scrollTop + n.scrollLeft;
-    if (n.localName === "html") { const w = H.winOf(n); sum += w.scrollX + w.scrollY; }
-  }
-  return { x, y, sig: Math.round(sum), scroll_y: Math.round(scrollY), hidden: document.visibilityState === "hidden" };
-}
-
-// Scripted scroll for when a wheel event cannot do it: the nearest container under the point that moves, else the window.
-function pageScrollBy(H, a) {
-  for (const n of H.chain(H.deepAt(a.x, a.y))) {
-    const before = n.scrollTop + n.scrollLeft;
-    n.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
-    if (n.scrollTop + n.scrollLeft !== before) return true;
-  }
-  const before = scrollX + scrollY;
-  window.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
-  return scrollX + scrollY !== before;
-}
-
-// A right-click's native browser menu is useless to automation and is a real OS popup: keep it from opening.
-// Bubble phase on window, so a page's own context-menu handler still runs first and untouched.
-function pageSuppressContextMenu(H) {
-  const wins = new Set([window]);
-  for (const r of H.roots()) if (r.nodeType === 9 && r.defaultView) wins.add(r.defaultView);
-  for (const w of wins) {
-    const h = (e) => e.preventDefault();
-    w.addEventListener("contextmenu", h, false);
-    setTimeout(() => w.removeEventListener("contextmenu", h, false), 1500);
-  }
-  return true;
-}
-
-const HELPERS_SRC = pageHelpers.toString();
-const pageFnSrc = new Map();
-function pageExpr(fn, args) {
-  let src = pageFnSrc.get(fn);
-  if (!src) pageFnSrc.set(fn, (src = fn.toString()));
-  return `(() => { const H = (${HELPERS_SRC})(); return (${src})(H, ${JSON.stringify(args ?? null)}); })()`;
-}
-
 // Width/height of a JPEG from its SOF marker (to report the real screenshot scale).
 function jpegSize(buf) {
   let i = 2;
@@ -930,127 +194,31 @@ function jpegSize(buf) {
   return null;
 }
 
+// --- Cursor overlay points (swarm plan step 5) ---
+// One page read per tab (refreshed after a navigation, a frame resize or a park): the window's screen position and
+// the viewport's offset inside it, in the browser's screen DIPs, sent as physical screen px (exact on a 100% agent
+// monitor; the worker maps physical px into its own DPI space). Then every pointer step is pure math plus one
+// fire-and-forget worker line.
+export const OVERLAY_GEOM_EXPR = "({sx: screenX, sy: screenY, ow: outerWidth, oh: outerHeight, iw: innerWidth, ih: innerHeight})";
+
+export function overlayGeom(m) {
+  if (!m || ![m.sx, m.sy, m.ow, m.oh, m.iw, m.ih].every(Number.isFinite) || m.ow <= 0 || m.iw <= 0) return null;
+  const side = Math.max(0, (m.ow - m.iw) / 2); // left/right frame (0 for a Win11 Chromium window)
+  return { left: m.sx, top: m.sy, offX: side, offY: Math.max(0, m.oh - m.ih - side), zoom: 1 };
+}
+
+// A viewport CSS point -> screen px.
+export function webScreenPoint(g, x, y) {
+  if (!g || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x: Math.round(g.left + g.offX + x * g.zoom), y: Math.round(g.top + g.offY + y * g.zoom) };
+}
+
 // A CDP call could not finish (or must not start) because a JavaScript dialog holds the page.
 class DialogOpenError extends Error {
   constructor(dialog, preexisting) {
     super(preexisting ? "Blocked by JS dialog" : "JavaScript dialog opened");
     this.dialog = dialog;
     this.preexisting = preexisting;
-  }
-}
-
-class CdpSession {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl;
-    this.ws = null;
-    this.seq = 0;
-    this.pending = new Map();
-    this.listeners = new Map(); // CDP event method -> Set<fn(params, sessionId)>
-  }
-
-  // Persistent event listeners. `sessionId` is set for events from a flat child session.
-  on(method, fn) {
-    let set = this.listeners.get(method);
-    if (!set) this.listeners.set(method, (set = new Set()));
-    set.add(fn);
-    return this;
-  }
-
-  off(method, fn) {
-    const set = this.listeners.get(method);
-    if (set) {
-      set.delete(fn);
-      if (!set.size) this.listeners.delete(method);
-    }
-    return this;
-  }
-
-  emit(method, params, sessionId) {
-    const set = this.listeners.get(method);
-    if (!set) return;
-    for (const fn of [...set]) {
-      try { fn(params, sessionId); } catch {}
-    }
-  }
-
-  async connect(timeoutMs = 5000) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
-    await new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.wsUrl);
-      const timer = setTimeout(() => {
-        try { ws.close(); } catch {}
-        reject(new Error(`CDP WebSocket connect timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-
-      ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        this.ws = ws;
-        resolve();
-      });
-      ws.addEventListener("error", (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`CDP WebSocket error: ${ev.message || "connection failed"}`));
-      });
-      ws.addEventListener("message", (ev) => {
-        let msg;
-        try { msg = JSON.parse(String(ev.data)); } catch { return; }
-        if (msg.id !== undefined) {
-          const entry = this.pending.get(msg.id);
-          if (!entry) return; // a call we stopped waiting for (timeout, or raced by a dialog)
-          this.pending.delete(msg.id);
-          clearTimeout(entry.timer);
-          if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-          else entry.resolve(msg.result);
-        } else if (msg.method) {
-          this.emit(msg.method, msg.params || {}, msg.sessionId);
-        }
-      });
-      ws.addEventListener("close", () => {
-        for (const [, entry] of this.pending) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error("CDP WebSocket closed"));
-        }
-        this.pending.clear();
-        if (this.ws === ws) this.ws = null;
-      });
-    });
-  }
-
-  // `sessionId` addresses a flat child session (Target.attachToTarget {flatten:true}) over this same socket.
-  send(method, params = {}, timeoutMs = 10000, sessionId = undefined) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("CDP WebSocket not open"));
-    }
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
-    });
-  }
-
-  // One-shot wait for an event (optionally only one that passes `predicate`); resolves null on timeout.
-  waitForEvent(method, timeoutMs = 6000, predicate = null) {
-    return new Promise((resolve) => {
-      const done = (val) => {
-        clearTimeout(timer);
-        this.off(method, onEvent);
-        resolve(val);
-      };
-      const onEvent = (params) => {
-        if (!predicate || predicate(params)) done(params || {});
-      };
-      const timer = setTimeout(() => done(null), timeoutMs);
-      this.on(method, onEvent);
-    });
-  }
-
-  close() {
-    try { this.ws?.close(); } catch {}
-    this.ws = null;
   }
 }
 
@@ -1076,9 +244,15 @@ export const STEP_METHODS = {
 const POPUP_ACTIONS = new Set(["click", "double_click", "right_click", "press"]);
 
 export class IsolatedBrowser {
-  constructor({ profileDir = DEFAULT_PROFILE_DIR, winWorkerCall } = {}) {
+  constructor({ profileDir = DEFAULT_PROFILE_DIR, winWorkerCall, winWorkerNotify = null, monitorSlice = null } = {}) {
     this.profileDir = profileDir;
     this.winWorkerCall = winWorkerCall; // optional persistent worker call (foreground checks)
+    this.winWorkerNotify = winWorkerNotify; // optional fire-and-forget worker line (cursor overlay points)
+    // (monitor) => { ok, frame } | { ok:false, code, error } (may be async): this agent's slice of a web_open
+    // `monitor` (swarm plan step 4). fastwincua-mcp passes one that reads the worker's monitor list. Without it,
+    // web_open refuses `monitor`.
+    this.monitorSlice = monitorSlice;
+    this.tabFrames = new Map(); // targetId -> the slice a web_open monitor put it in (its popups follow it there)
     this.sessionId = crypto.randomBytes(4).toString("hex"); // names this session's lease file
     this.port = null;
     this.browserPid = null;
@@ -1086,7 +260,6 @@ export class IsolatedBrowser {
     this.ownTabs = new Set(); // CDP target ids this session created (never touch other sessions' tabs)
     this.tabs = new Map(); // tabId -> tab entry { id, session, pendingDialog, lastSnapshotId, ... }
     this.activeTabId = null;
-    this.placement = null;
     this.snapSeq = 0; // element snapshots are numbered w1, w2, ... across all of this session's tabs
     this.pendingPopups = []; // popups adopted from Target.targetCreated, not yet reported to the caller
     this.popupInfo = new Map(); // targetId -> the popup entry (its url is kept current)
@@ -1318,12 +491,10 @@ export class IsolatedBrowser {
 
     const t0 = performance.now();
     const exe = resolveBrowserExe();
-    const frame = parkFrame(); // no frame configured: Windows picks the place, we never move the window
     const res = await launchBg(exe, [
       `--user-data-dir=${this.profileDir}`,
       "--remote-debugging-port=0",
       "--remote-debugging-address=127.0.0.1",
-      ...(frame ? [`--window-position=${frame.x},${frame.y}`, `--window-size=${frame.width},${frame.height}`] : []),
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-networking",
@@ -1419,11 +590,11 @@ export class IsolatedBrowser {
     return bs.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: DOWNLOAD_DIR, eventsEnabled: true }, 2000).catch(() => {});
   }
 
-  // Put a tab's window in the configured park frame through CDP (no activation) and report where it really is.
-  // With no park frame configured this does nothing and returns null: the window stays where Windows put it.
-  async parkWindow(targetId) {
-    const frame = parkFrame();
+  // Put a tab's window in `frame` through CDP (no activation) and report where it really is.
+  // With no frame this does nothing and returns null: the window stays where Windows put it.
+  async parkWindow(targetId, frame) {
     if (!frame) return null;
+    this.tabFrames.set(targetId, frame);
     const bs = await this.browserSession();
     const { windowId, bounds } = await bs.send("Browser.getWindowForTarget", { targetId });
     if (inFrame(bounds, frame)) return { ok: true, bounds };
@@ -1434,16 +605,17 @@ export class IsolatedBrowser {
       windowId,
       bounds: { left: frame.x, top: frame.y, width: frame.width, height: frame.height },
     });
+    const moved = this.tabs.get(targetId);
+    if (moved) moved.overlayGeom = null;
     const after = (await bs.send("Browser.getWindowBounds", { windowId })).bounds;
     return { ok: inFrame(after, frame), bounds: after };
   }
 
-  // Every session tab gets its own background window (in the park frame, when one is configured), so it is
+  // Every session tab gets its own background window (created in `frame` when web_open passed a monitor), so it is
   // always the visible tab of its window (input to a tab hidden behind another tab does not land) and opening
   // it never takes focus.
-  async createOwnTab() {
+  async createOwnTab(frame = null) {
     const bs = await this.browserSession();
-    const frame = parkFrame();
     const { targetId } = await bs.send("Target.createTarget", {
       url: "about:blank",
       newWindow: true,
@@ -1452,20 +624,19 @@ export class IsolatedBrowser {
     });
     this.ownTabs.add(targetId);
     this.saveLease();
-    this.placement = await this.parkWindow(targetId).catch((e) => ({ ok: false, error: e.message }));
     return targetId;
   }
 
   // Pages opened by one of our tabs (target=_blank, window.open) belong to this session too. Called from
-  // Target.targetCreated the moment the page exists: it becomes ours, is parked (when a frame is configured)
-  // and queued for the caller.
+  // Target.targetCreated the moment the page exists: it becomes ours, is moved into its opener's slice (when a
+  // web_open monitor placed the opener) and queued for the caller.
   adoptTarget(info) {
     if (!info || info.type !== "page" || !info.openerId) return null;
     if (!this.ownTabs.has(info.openerId) || this.ownTabs.has(info.targetId)) return null;
     this.ownTabs.add(info.targetId);
     this.saveLease();
     const entry = { tab_id: info.targetId, url: info.url || "" };
-    Object.defineProperty(entry, "parked", { value: this.parkWindow(info.targetId).catch(() => {}), enumerable: false });
+    Object.defineProperty(entry, "parked", { value: this.parkWindow(info.targetId, this.tabFrames.get(info.openerId) || null).catch(() => {}), enumerable: false });
     // Which tab opened it: a batch only follows popups that descend from its own tab. Kept out of the JSON results.
     Object.defineProperty(entry, "openerId", { value: info.openerId || null, enumerable: false });
     this.popupInfo.set(info.targetId, entry);
@@ -1490,9 +661,47 @@ export class IsolatedBrowser {
     }
   }
 
+  // Mark a pointer step's viewport point on this agent's cursor overlay. Never awaited, never throws: with no cached
+  // geometry the point waits for one page read (started here, not awaited), and only the latest such point is sent.
+  overlayPoint(tab, x, y) {
+    try {
+      if (!this.winWorkerNotify || !tab) return;
+      if (tab.overlayGeom) {
+        const p = webScreenPoint(tab.overlayGeom, x, y);
+        if (p) this.winWorkerNotify("overlay_point", p);
+        return;
+      }
+      tab.overlayPending = { x, y };
+      if (tab.overlayGeomLoading) return;
+      tab.overlayGeomLoading = true;
+      this.tabSend(tab, "Runtime.evaluate", { expression: OVERLAY_GEOM_EXPR, returnByValue: true }, 1500)
+        .then((r) => { tab.overlayGeom = overlayGeom(r?.result?.value); }, () => {})
+        .finally(() => {
+          tab.overlayGeomLoading = false;
+          const p = tab.overlayPending;
+          tab.overlayPending = null;
+          if (p && tab.overlayGeom) this.overlayPoint(tab, p.x, p.y);
+        });
+    } catch {}
+  }
+
   async foregroundHwnd() {
     const r = await this.workerCall("foreground");
     return r?.ok && r.hwnd ? r.hwnd : null;
+  }
+
+  // Swarm plan step 3: one foreground read with both fields. `hwnd` is the raw foreground (for "what is in front
+  // now" comparisons); `baseline` reads another agent's burst target as that burst's baseline, so it is what
+  // userFg, fg_before and fg_after store (focus is never "restored" to another agent's window).
+  async foregroundPair() {
+    const r = await this.workerCall("foreground");
+    if (!r?.ok || !r.hwnd) return null;
+    return { hwnd: r.hwnd, baseline: Number.isInteger(r.baseline_hwnd) && r.baseline_hwnd !== 0 ? r.baseline_hwnd : r.hwnd, idle_ms: r.idle_ms };
+  }
+
+  async baselineHwnd() {
+    const f = await this.foregroundPair();
+    return f ? f.baseline : null;
   }
 
   // The pid that owns the isolated browser's windows (also when another session launched it).
@@ -1512,11 +721,12 @@ export class IsolatedBrowser {
   // the last one seen (userFg) is used, as the popup watcher between calls does.
   async guardFocus(prevArg) {
     if (!this.winWorkerCall) return false;
-    const now = await this.foregroundHwnd(); // the pre-restore sample
+    const fg = await this.foregroundPair(); // the pre-restore sample
+    const now = fg ? fg.hwnd : null;
     if (!now) return false;
     const prev = prevArg !== undefined ? prevArg : this.userFg;
     if (!prev || now === prev) {
-      this.userFg = now;
+      this.userFg = fg.baseline;
       this._userFgSeenAt = performance.now();
       return false;
     }
@@ -1531,13 +741,14 @@ export class IsolatedBrowser {
     const ours = new Set(wl.windows.map((w) => w.hwnd));
     if (!ours.has(now) || ours.has(prev)) {
       focusDebug("guard: not ours, adopt", { prev, now, pid, ours: [...ours] });
-      this.userFg = now; // the user moved on by themselves (or is working inside the isolated browser)
+      this.userFg = fg.baseline; // the user moved on by themselves (or is working inside the isolated browser)
       this._userFgSeenAt = performance.now();
       return false;
     }
     // min_idle_ms: with keyboard or mouse input in the last 200 ms the user may have clicked into the isolated
     // browser on purpose, so the worker leaves focus alone. userFg is kept, so a later look tries again.
-    const r = await this.workerCall("restore_foreground", { hwnd: prev, expected: now, min_idle_ms: 200 }, 1500);
+    // lock_wait_ms: the worker waits for the shared pointer lock below this 1500 ms cap, else skips (swarm step 3).
+    const r = await this.workerCall("restore_foreground", { hwnd: prev, expected: now, min_idle_ms: 200, lock_wait_ms: 1200 }, 1500);
     focusDebug("guard: restore", { prev, now, restored: r?.restored, reason: r?.reason || r?.error });
     if (r?.restored) return true;
     if (r && /live hwnd/.test(r.error || "")) this.userFg = null; // the user's window closed meanwhile
@@ -1551,15 +762,15 @@ export class IsolatedBrowser {
   // before-sample (null when unmeasurable).
   async startFocus() {
     if (!this.winWorkerCall) return null;
-    const f = await this.workerCall("foreground");
-    const now = f?.ok && f.hwnd ? f.hwnd : null;
+    const f = await this.foregroundPair();
+    const now = f ? f.baseline : null;
     if (!now) return null;
     const sinceSeen = this._userFgSeenAt ? performance.now() - this._userFgSeenAt : null;
     if (this.userFg && now !== this.userFg && Number.isFinite(f.idle_ms) && sinceSeen !== null && f.idle_ms >= sinceSeen) {
       focusDebug("start: changed with no user input since", { userFg: this.userFg, now, idle_ms: f.idle_ms, since_seen_ms: Math.round(sinceSeen) });
       if (await this.guardFocus()) {
         this.focusRestores++;
-        return (await this.foregroundHwnd()) || this.userFg;
+        return (await this.baselineHwnd()) || this.userFg;
       }
     }
     this.userFg = now;
@@ -1657,7 +868,7 @@ export class IsolatedBrowser {
     }
   }
 
-  async _getTabSession(tabId = null, { createNew = false } = {}) {
+  async _getTabSession(tabId = null, { createNew = false, frame = null } = {}) {
     await this.ensureStarted();
     this.assertSignedOut(); // every entry point, not just web_open
     const list = await (await fetch(`http://127.0.0.1:${this.port}/json/list`)).json();
@@ -1669,6 +880,7 @@ export class IsolatedBrowser {
         this.tabs.get(id)?.session.close();
         this.tabs.delete(id);
         this.popupInfo.delete(id);
+        this.tabFrames.delete(id);
         pruned = true;
       }
     }
@@ -1688,7 +900,7 @@ export class IsolatedBrowser {
       }
       id = tabId;
     } else if (createNew || !this.activeTabId) {
-      id = await this.createOwnTab();
+      id = await this.createOwnTab(frame);
     } else {
       id = this.activeTabId;
     }
@@ -1766,7 +978,9 @@ export class IsolatedBrowser {
       tab.navCount++;
       tab.lastSnapshotId = null; // a new document: every element ref from the old one is void
       tab.pendingFileChooser = null;
+      tab.overlayGeom = null;
     });
+    s.on("Page.frameResized", () => { tab.overlayGeom = null; });
     s.on("Page.navigatedWithinDocument", (p) => { if (p.frameId === tab.frameId) tab.navCount++; });
     s.on("Input.dragIntercepted", (p) => { tab.dragData = p.data; });
   }
@@ -1862,25 +1076,37 @@ export class IsolatedBrowser {
     const res = await this.guard(() => this._open(args));
     if (fgBefore && (await this.guardFocus(fgBefore))) this.focusRestores++;
     const restored = this.focusRestores !== restores0;
-    const fgAfter = await this.foregroundHwnd().catch(() => null);
+    const fgAfter = await this.baselineHwnd().catch(() => null);
     this.watchFocus(res?.cold_browser_start ? 4000 : 1200); // a cold start activates later (seconds)
     if (res && typeof res === "object") Object.assign(res, { fg_before: fgBefore, fg_after: fgAfter }, restored ? { focus_restored: true } : {});
     return res;
   }
 
-  async _open({ url, tab_id, new_tab = false, max_wait_ms = 6000, min_chars = 250, max_chars = 12000, include_links = false, include_elements = false, filter_goal } = {}) {
+  async _open({ url, tab_id, new_tab = false, max_wait_ms = 6000, min_chars = 250, max_chars = 12000, include_links = false, include_elements = false, filter_goal, monitor = null } = {}) {
     const t0 = performance.now();
     const phases = {};
     max_wait_ms = Math.min(15000, Math.max(500, Number(max_wait_ms) || 6000));
     max_chars = Math.min(24000, Math.max(500, Number(max_chars) || 12000));
     if (!/^https?:\/\//i.test(String(url || ""))) return { ok: false, error: "web_open needs a full http(s) URL" };
+    // `monitor`: this agent's slice of that monitor; an unknown monitor is refused before the browser starts.
+    let slice = null;
+    if (monitor != null && String(monitor).trim() !== "") {
+      slice = this.monitorSlice ? await this.monitorSlice(monitor) : { ok: false, code: "monitors_unavailable", error: "monitor needs the native worker" };
+      if (!slice?.ok) return { ok: false, code: slice?.code, error: slice?.error || "monitor could not be resolved" };
+    }
 
     const startInfo = await this.ensureStarted();
     if (startInfo.started) phases.browser_launch_ms = startInfo.launch_ms;
     this.assertSignedOut();
 
     const late = await this.collectPopups();
-    const tab = await this.getTabSession(tab_id, { createNew: new_tab });
+    const tab = await this.getTabSession(tab_id, { createNew: new_tab, frame: slice?.frame || null });
+    let placement = null;
+    if (slice) {
+      const tPark0 = performance.now();
+      placement = await this.parkWindow(tab.id, slice.frame).catch((e) => ({ ok: false, error: e.message }));
+      phases.park_ms = Math.round(performance.now() - tPark0);
+    }
     this.applyDownloadBehavior(); // the URL may be a file
     const tNav0 = performance.now();
     const nav = await this.navigateConfirmed(tab, url, Math.min(max_wait_ms, 5000));
@@ -1950,7 +1176,7 @@ export class IsolatedBrowser {
       ...(snapshot.elements ? { snapshot_id: snapshot.snapshot_id, element_count: snapshot.element_count, elements: snapshot.elements } : {}),
       triage,
       ...(matches ? { matches } : {}),
-      ...(this.placement && !this.placement.ok ? { warning: "Browser window may not be in the configured agent park frame", placement: this.placement } : {}),
+      ...(placement ? { placement_ok: placement.ok === true, ...(placement.ok ? {} : { warning: `Browser window did not land in its slot on ${slice.device}`, placement }) } : {}),
     };
   }
 
@@ -2108,7 +1334,7 @@ export class IsolatedBrowser {
     const res = await this.guard(() => this._act({ ...args, fgBefore }));
     if (res && typeof res === "object" && !("fg_after" in res)) {
       res.fg_before = fgBefore;
-      res.fg_after = await this.foregroundHwnd().catch(() => null);
+      res.fg_after = await this.baselineHwnd().catch(() => null);
     }
     if (res && typeof res === "object" && this.focusRestores !== restores0) res.focus_restored = true;
     this.watchFocus(); // a navigation this call started can activate the window after it returns (see open())
@@ -2168,6 +1394,7 @@ export class IsolatedBrowser {
       // in order, and the press that follows flushes it. Returns false when the wait was cut short.
       move: async (params) => {
         if (io.dialogHit) return false;
+        this.overlayPoint(io.tab, params.x, params.y); // click, hover, drag stroke, type-at-point (swarm plan step 5)
         const sent = this.tabSend(io.tab, "Input.dispatchMouseEvent", { type: "mouseMoved", ...params }).then(() => "ok", (err) => err);
         const r = await Promise.race([sent, sleep(MOVE_ACK_MS).then(() => "slow")]);
         if (r instanceof DialogOpenError && !r.preexisting) {
@@ -2224,7 +1451,7 @@ export class IsolatedBrowser {
       const downloads = this.downloads.filter((d) => !downloadsBefore.has(d.guid)).map(({ guid, ...d }) => d);
       // This call's guard compares with this call's own before-sample; without one, focus is left alone.
       if (fgBefore && (await this.guardFocus(fgBefore))) this.focusRestores++;
-      const fgAfter = await this.foregroundHwnd().catch(() => null); // read once, after any hand-back
+      const fgAfter = await this.baselineHwnd().catch(() => null); // read once, after any hand-back
       if (stop && !error) error = `Cancelled after ${results.length} of ${steps.length} step(s) ran; the page was not observed`;
       return {
         ok: ok && !stop,
@@ -2421,7 +1648,10 @@ export class IsolatedBrowser {
     tab.dragData = null;
     let pressed = false;
     let html5 = false;
-    const drag = (type, x, y) => io.input("Input.dispatchDragEvent", { type, x, y, data: tab.dragData });
+    const drag = (type, x, y) => {
+      this.overlayPoint(tab, x, y);
+      return io.input("Input.dispatchDragEvent", { type, x, y, data: tab.dragData });
+    };
     try {
       await io.move({ x: from.x, y: from.y });
       pressed = await io.input("Input.dispatchMouseEvent", { type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1 });
@@ -2493,6 +1723,7 @@ export class IsolatedBrowser {
       }
     }
     if (f?.status !== "ok") return { error: "type: no focused input. Pass selector, index (from web_read) or text_match." };
+    if (Number.isFinite(f.cx) && Number.isFinite(f.cy)) this.overlayPoint(io.tab, f.cx, f.cy);
 
     let cleared;
     if (step.clear && f.has_content) {
@@ -2607,6 +1838,7 @@ export class IsolatedBrowser {
     if (loc.error) return loc;
     const before = await io.page(pageScrollState, loc.none ? null : { x: loc.x, y: loc.y });
     const at = { x: before.x, y: before.y };
+    this.overlayPoint(io.tab, at.x, at.y);
     let after = before;
     // A tab hidden behind another tab of its window never acks a wheel event (measured: 10 s timeout): script it.
     if (!before.hidden) {

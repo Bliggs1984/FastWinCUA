@@ -6,9 +6,9 @@
  * Combines:
  * - Persistent native C# Win32 + UIAutomation worker (`fastwincua-win.exe`, ~10-40ms/call)
  *   for ANY Windows desktop app (Notepad, Calculator, Settings, DaVinci Resolve, Explorer, Electron).
- * - Dedicated isolated background Edge/Chrome CDP engine (`cdp-client.mjs`), parked on the agent monitor
- *   when one is configured (true zero focus steal, ~15-40ms DOM reads/actions, never touches personal Edge cookies).
- * - Monitor placement comes from lib/agent-display.mjs (machine setting); with nothing configured no monitor is assumed.
+ * - Dedicated isolated background Edge/Chrome CDP engine (`cdp-client.mjs`) (true zero focus steal, ~15-40ms DOM
+ *   reads/actions, never touches personal Edge cookies).
+ * - No monitor is assumed: windows open where Windows places them unless a call passes `monitor` (win_open/web_open).
  * - Unified `run_batch` tool chaining desktop apps + browser tabs in ONE call with `$0.field` piping.
  */
 
@@ -19,8 +19,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { IsolatedBrowser } from "./cdp-client.mjs";
 import { workerSourceHash } from "./build-stamp.mjs";
-import { loadAgentDisplay, agentDisplayEnv, agentDisplaySummary } from "../lib/agent-display.mjs";
-import { initPick, step as pickStep, provenPidOf, ownershipLabel, timeoutRestoreAllowed, initLateBind, lateBindStep } from "../lib/launch-pick.mjs";
+import { loadAgentDisplay, agentDisplayEnv, PLACEMENT_HINT, agentPark, setAgentLabel, monitorSlice } from "../lib/agent-display.mjs";
+import { createWinOpen } from "./win-open.mjs";
+import { OwnedWindows, writeRecord, readRecords, scopeDecision, scopeRefusal } from "../lib/agent-registry.mjs";
 // import.meta.main is Node 22.18+/24.2+; on older Node compare the entry script path instead.
 const IS_MAIN = import.meta.main ?? (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
 if (IS_MAIN) for (const w of loadAgentDisplay().warnings || []) console.error(`[fastwincua] agent display config: ${w}`);
@@ -32,7 +33,7 @@ const MAX_PERF_LOG_BYTES = 2 * 1024 * 1024;
 
 const SERVER_INSTRUCTIONS = [
   "FastWinCUA: DEFAULT fast computer use on this PC. Background Windows UIA + an isolated, signed-out browser over CDP. $0.",
-  `- ${agentDisplaySummary()} Results report focus_changed; it should be false.`,
+  `- ${PLACEMENT_HINT} Results report focus_changed; it should be false.`,
   "- DESKTOP APP: `win_open({app:'notepad'})` returns hwnd + stable UIA rows `[N]`. Act with `win_act({hwnd, steps:[{action:'invoke', token:'s3:12'}]})` (supports invoke, set_value, toggle, select, expand, collapse, set_range, click_bg, double_click_bg, right_click_bg, type_bg, key_bg, scroll_bg, menu, wait_for, wait_stable, set_frame, close). For visual apps use `win_screenshot` then `click_bg` with `coord_space:'screenshot'`.",
   "- Every input step reports `effect` (changed/no_change/unknown); `suspected_noop:true` means a step showed no visible change (app still loading? wrong spot?): look before repeating it. Refusals carry `code`, `covering` windows and `next` fixes (a clear `set_frame` rect, `raise:true`). A burst left-click hands focus back, which can close a menu/dropdown it opened: open those with invoke/expand/menu.",
   "- WEB PAGE: `web_open({url, include_elements:true})` opens & returns text + interactive elements (`ref:'w1:3'`) in ONE call. Act with `web_act({steps:[{action:'type', ref:'w1:3', text:'x'}, {action:'press', key:'Enter'}]})` (returns compact `observed` state by default; supports click, double_click, right_click, hover, drag, type, press with Ctrl/Shift/Alt chords, select, upload, scroll, dialog, wait_for, navigate, back, forward, reload). Use `web_read({include_screenshot:true})` for visual/canvas pages.",
@@ -58,7 +59,7 @@ const WIN_STEP = {
     key: { type: "string", description: "key_bg: Enter, Esc, Tab, Backspace, Delete, Space, arrows, Home/End, PageUp/Down, F1-F12, a-z, 0-9" },
     x: { type: "integer" },
     y: { type: "integer" },
-    width: { type: "integer", description: "set_frame (no x/y/width/height = park frame)" },
+    width: { type: "integer", description: "set_frame needs x/y/width/height" },
     height: { type: "integer" },
     to_x: { type: "integer", description: "drag_bg end x" },
     to_y: { type: "integer", description: "drag_bg end y" },
@@ -69,7 +70,7 @@ const WIN_STEP = {
     coord_space: { type: "string", enum: ["window", "screenshot"], description: "'screenshot' = pixels from win_screenshot" },
     direction: { type: "string", enum: ["up", "down"] },
     amount: { type: "integer" },
-    menu_path: { type: "array", items: { type: "string" }, description: "Classic menu path, e.g. ['File','Save']" },
+    menu_path: { type: "array", items: { type: "string" }, description: "Menu path (any app), e.g. ['File','Save']" },
     query: { type: "string", description: "wait_for UIA substring (`a|b`)" },
     timeout_ms: { type: "integer", description: "wait_for/wait_stable ms (max 8000)" },
     delay_ms: { type: "integer", description: "Pause after step (max 2000)" },
@@ -138,7 +139,7 @@ const TOOLS = [
   },
   {
     name: "win_open",
-    description: "1-call find or background-launch (SW_SHOWNOACTIVATE) any desktop app, park it if this machine configures parking, and return its lean UIA tree `[N]`. Reports focus_changed and placement_ok.",
+    description: "1-call find or background-launch (SW_SHOWNOACTIVATE) any desktop app and return its lean UIA tree `[N]`. Reports focus_changed and placement_ok.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -147,9 +148,9 @@ const TOOLS = [
         app: { type: "string", description: "Exe name, e.g. 'notepad' or 'calc' (Calculator)" },
         exe: { type: "string", description: "Full .exe path when not on PATH (e.g. Resolve)" },
         args: { type: "array", items: { type: "string" }, description: "Optional CLI arguments" },
-        park: { type: "boolean", description: "Park a launched window per machine setting (default true; no-op if none)" },
-        park_existing: { type: "boolean", description: "Also park a reused window (default false)" },
-        reuse_existing: { type: "boolean", description: "Also reuse a window the USER opened (default false: only this session's)" },
+        monitor: { type: "string", description: "win_list monitors device ('DISPLAY2') or 'primary': open in this agent's slot there (default: not moved)" },
+        park_existing: { type: "boolean", description: "Also move a reused window to monitor (default false)" },
+        reuse_existing: { type: "boolean", description: "Reuse a USER's window too (default false); win_act on it needs allow_user_window" },
         query: { type: "string", description: "Optional UIA substring filter (`a|b`)" },
         max_elements: { type: "integer", minimum: 10, maximum: 400, description: "Max UIA elements (default 150)" },
         max_depth: { type: "integer", minimum: 2, maximum: 20, description: "Max UIA depth (default 12)" },
@@ -184,7 +185,7 @@ const TOOLS = [
       properties: {
         hwnd: { type: "integer", description: "Target window handle" },
         steps: { type: "array", description: "Ordered steps", items: WIN_STEP },
-        allow_user_window: { type: "boolean", description: "Allow `close` of a window this session did not open (user asked)" },
+        allow_user_window: { type: "boolean", description: "Act on a window no agent opened (user asked)" },
         observe_diff: { type: "boolean", description: "Return UIA diff after last step (default true)" },
         observe_query: { type: "string", description: "Query filter for the diff" },
         verify: { type: "boolean", description: "Effect check per input step (default true)" },
@@ -222,6 +223,7 @@ const TOOLS = [
         include_links: { type: "boolean", description: "Also return up to 40 structured {text, href} links" },
         include_elements: { type: "boolean", description: "Also return interactive elements + snapshot_id (default false)" },
         filter_goal: { type: "string", description: "Optional goal for <1ms local $0 chunk ranking" },
+        monitor: { type: "string", description: "As win_open monitor" },
       },
     },
   },
@@ -306,6 +308,14 @@ export function takeTiming(result, rtMs) {
 // Build stamp check (plan step 3), off the critical path: the client queues a tiny ping first. A worker built
 // from other source than native/fastwincua-win.cs logs stale_worker (verify-proxy makes it a hard fail).
 function onWorkerStamp(info) {
+  // Agent label (swarm plan step 1): the worker claimed it at start. A changed label (the old one was taken in a
+  // restart gap) or a first start rewrites this agent's registry record, which also overwrites a dead owner's.
+  if (info.agent) {
+    agentLabel = info.agent;
+    syncAgentRecord();
+  }
+  // Swarm plan step 4: the label picks this agent's slot of a requested monitor (win_open / web_open `monitor`).
+  setAgentLabel(info.agent);
   const want = workerSourceHash(path.join(__dirname, "fastwincua-win.cs"));
   if (!want || info.source_hash === want) return;
   logPerf({ event: "stale_worker", exe_source_hash: info.source_hash, source_hash: want });
@@ -315,19 +325,59 @@ function onWorkerStamp(info) {
 function workerEnv() {
   const cleanEnv = { ...process.env };
   delete cleanEnv.ELECTRON_RUN_AS_NODE;
-  // The worker sees exactly the agent-display setting this server resolved (env > config file > none).
-  delete cleanEnv.FASTWINCUA_AGENT_DISPLAY;
-  delete cleanEnv.FASTWINCUA_PARK_FRAME;
+  // The label to ask for: ours from before a worker restart, else the FASTWINCUA_AGENT override (else lowest free).
+  if (agentLabel) cleanEnv.FASTWINCUA_AGENT = agentLabel;
   return Object.assign(cleanEnv, agentDisplayEnv());
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // --warm-aumid: the long-lived worker builds its packaged-app AUMID cache and activation manager in the background.
-const winWorker = new WinWorker({ exe: WORKER_EXE, args: ["--warm-aumid"], env: workerEnv, takeResult: takeTiming, onStamp: onWorkerStamp });
-const browser = new IsolatedBrowser({ winWorkerCall: (cmd, p) => winWorker.call(cmd, p, 5000, { soft: true }) });
+// --agent: only this server's worker claims an agent label (the proxy, benches and one-shot helpers never do).
+const winWorker = new WinWorker({ exe: WORKER_EXE, args: ["--warm-aumid", "--agent"], env: workerEnv, takeResult: takeTiming, onStamp: onWorkerStamp });
+// This agent's label + park_slots. Waits for the worker's startup ping (immediate once it has answered), so a window
+// is never put in another agent's slot (swarm plan step 4).
+const getAgentPark = async () => { await winWorker.ready(); return agentPark(); };
+// web_open `monitor`: this agent's slice of that monitor's work area ({ ok, frame } or a refusal).
+async function monitorSliceFor(monitor) {
+  const [agent, wl] = await Promise.all([getAgentPark(), winWorker.call("list_windows", { app: "\u0000none", include_monitors: true }, 5000, { soft: true })]);
+  if (!wl?.ok) return { ok: false, code: "monitors_unavailable", error: `Could not list monitors: ${wl?.error || "worker unavailable"}` };
+  return monitorSlice(wl.monitors, monitor, { label: agent.label, park_slots: agent.park_slots });
+}
+const browser = new IsolatedBrowser({
+  winWorkerCall: (cmd, p) => winWorker.call(cmd, p, 5000, { soft: true }),
+  // Swarm plan step 5: web pointer steps mark this agent's cursor overlay (fire-and-forget, no reply).
+  winWorkerNotify: loadAgentDisplay().cursor_overlay ? (cmd, p) => winWorker.notify(cmd, p) : null,
+  monitorSlice: monitorSliceFor,
+});
 
+// This agent's label (A1, A2, ...) once the worker's startup ping reports it; null until then.
+let agentLabel = null;
 // Map<hwnd, pid> for windows this session launched (reused by default; closable without allow_user_window).
-const ownedHwnds = new Map();
+// Every change rewrites this agent's registry record (%USERPROFILE%\.fastwincua\agents\A{n}.json).
+const ownedHwnds = new OwnedWindows(() => syncAgentRecord());
+function syncAgentRecord() {
+  if (agentLabel) writeRecord({ label: agentLabel, ownedHwnds });
+}
+
+// Scope facts (swarm plan step 2): the other agents' records plus ONE worker `scope` call (sub-ms, no UIA) for
+// the windows' root owners, resolved pids and which labels are live. { windows, records, live } or { error }.
+async function scopeInfo(hwnds) {
+  const records = readRecords({ exclude: agentLabel });
+  const sc = await winWorker.call("scope", { hwnds, labels: records.map((r) => r.label) }, 3000, { soft: true })
+    .catch((e) => ({ ok: false, error: e.message }));
+  if (!sc?.ok || !Array.isArray(sc.windows)) return { error: sc?.error || "scope check unavailable" };
+  return { windows: sc.windows, records: sc.self ? records.filter((r) => r.label !== sc.self) : records, live: new Set(sc.live || []), t: sc.__t };
+}
+
+// win_open's reuse_existing: hwnd -> scopeDecision (user windows allowed, so `verdict` tells them apart), or null
+// when the check failed (win_open then reuses nothing: fail closed).
+async function scopeWindows(wins) {
+  const s = await scopeInfo(wins.map((w) => w.hwnd));
+  if (s.error) return null;
+  return new Map(s.windows.map((info) => [info.hwnd, scopeDecision({ info, ownedHwnds, records: s.records, live: s.live, allowUserWindow: true })]));
+}
+
+const winOpen = createWinOpen({ worker: winWorker, ownedHwnds, getAgent: getAgentPark, sleep, clockNow: () => performance.now(), scopeWindows });
 
 // Cancelled MCP request IDs (skip queued mutations & abort between batch steps).
 const cancelledIds = new Set();
@@ -355,254 +405,25 @@ function logPerf(entry) {
   } catch {}
 }
 
-async function isOwnedWindowLive(hwnd) {
-  const expectedPid = ownedHwnds.get(hwnd);
-  if (expectedPid === undefined) return false;
-  const wl = await winWorker.call("list_windows", { pid: expectedPid, include_minimized: true, include_monitors: false }, 5000, { soft: true }).catch(() => null);
-  const stillSame = Boolean(wl?.ok && (wl.windows || []).some((w) => w.hwnd === hwnd && w.pid === expectedPid));
-  if (!stillSame) ownedHwnds.delete(hwnd);
-  return stillSame;
+// Every step changes something except the two waits (swarm plan step 2: those need no scope check).
+export function isMutatingStep(s) {
+  const a = String(s?.action || "").toLowerCase();
+  return a !== "wait_for" && a !== "wait_stable";
 }
 
-async function foregroundInfo() {
-  try {
-    const r = await winWorker.call("foreground", {}, 5000, { soft: true });
-    // pid is resolved through ApplicationFrameHost to the hosted app for UWP frames (launch ownership proof).
-    return r?.ok ? { hwnd: r.hwnd, pid: Number.isInteger(r.pid) && r.pid > 0 ? r.pid : null, idle_ms: r.idle_ms ?? null } : null;
-  } catch {
-    return null;
-  }
-}
-
-async function foregroundHwnd() {
-  const info = await foregroundInfo();
-  return info ? info.hwnd : null;
-}
-
-async function handleWinOpen(args) {
-  const t0 = performance.now();
-  const phases = {};
-  const {
-    app,
-    exe,
-    args: cliArgs = [],
-    park: parkArg,
-    park_existing = false,
-    reuse_existing = false,
-    query = "",
-    max_elements = 150,
-    max_depth = 12,
-    wait_ms = 4000,
-    watch_ms = 3000,
-  } = args || {};
-  const waitMs = Math.min(60000, Math.max(1000, Number(wait_ms) || 4000));
-  const watchMs = Math.min(120000, Math.max(0, Number(watch_ms ?? 3000)));
-  // Parking only happens when this machine configures it (lib/agent-display.mjs); `park:false` opts out.
-  const agent = loadAgentDisplay();
-  const parkWanted = (parkArg ?? true) !== false;
-  const parkOn = parkWanted && agent.park;
-
-  if (!app) return { ok: false, error: "win_open requires `app`" };
-  const fgBefore = await foregroundHwnd();
-  // list_windows matches `app` as a substring of the exe name or title, so a full path ("C:/x/app.exe") would
-  // never match its own window: search by the file name instead.
-  const listApp = /[\\/]/.test(app) ? path.basename(app.replace(/\\/g, "/")) : app;
-
-  const tList0 = performance.now();
-  const [before, beforeAll] = await Promise.all([
-    winWorker.call("list_windows", { app: listApp, include_minimized: false, include_monitors: false }),
-    winWorker.call("list_windows", { include_minimized: true, include_monitors: false }),
-  ]);
-  if (!beforeAll?.ok) {
-    return { ok: false, error: beforeAll?.error || "Failed to list windows before launch", phases_ms: phases };
-  }
-  const beforeIds = new Set((beforeAll.windows || []).map((w) => w.hwnd));
-  phases.list_ms = Math.round(performance.now() - tList0);
-
-  // Default: reuse only a window THIS session opened (matching both hwnd and pid).
-  const exeMatches = (before.windows || []).filter((w) => w.match === "exe");
-  let target =
-    exeMatches.find((w) => ownedHwnds.has(w.hwnd) && ownedHwnds.get(w.hwnd) === w.pid) ||
-    (reuse_existing ? exeMatches[0] : null) ||
-    null;
-  let launched = false;
-
-  const giveFocusBack = async (ourHwnd, minIdleMs = 0) => {
-    const now = await foregroundHwnd();
-    if (!fgBefore || !now || now === fgBefore || now !== ourHwnd) return false;
-    const rr = await winWorker
-      .call("restore_foreground", { hwnd: fgBefore, expected: ourHwnd, ...(minIdleMs > 0 ? { min_idle_ms: minIdleMs } : {}) })
-      .catch(() => null);
-    return Boolean(rr?.restored);
-  };
-
-  // Launch ownership (lib/launch-pick.mjs): restoring focus, registering in ownedHwnds, watching and auto
-  // park all need proof that the window came from a process THIS call created. Unproven windows are still
-  // returned (second Notepad hand-off, warm activation), with owned:false and measured focus.
-  let ownedByLaunch = false;
-  let ownership = null;
-  let launchMethod = null;
-  const unprovenNote = "unrestored: launch ownership unproven";
-  if (!target) {
-    launched = true;
-    const tLaunch0 = performance.now();
-    const launchExe = exe || (/\.exe$/i.test(app) ? app : `${app}.exe`);
-    // `app` lets the worker activate packaged apps by AUMID; an explicit `exe` always skips activation.
-    const lr = await winWorker.call("launch_bg", { exe: launchExe, args: cliArgs, ...(exe ? {} : { app }) });
-    phases.launch_ms = Math.round(performance.now() - tLaunch0);
-    if (!lr.ok) {
-      const notFound = /error 2\b/.test(String(lr.error || ""));
-      if (lr.code === "activation_timeout") {
-        // Never replayed. Whatever window the late activation opens is not ours to touch.
-        const fgNow = await foregroundHwnd();
-        const changed = fgBefore === null || fgNow === null ? null : fgBefore !== fgNow;
-        return { ok: false, error: lr.error, code: lr.code, owned: false, focus_changed: changed, ...(changed ? { focus_note: unprovenNote } : {}), phases_ms: phases };
-      }
-      return {
-        ok: false,
-        error: notFound ? `"${launchExe}" was not found on PATH: pass exe with the app's full .exe path.` : lr.error,
-        phases_ms: phases,
-      };
-    }
-    launchMethod = lr.method || "create_process";
-    const provenPid = provenPidOf(lr);
-
-    // First read immediately, then every 20 ms (a list_windows read costs ~0.4 ms in the worker).
-    const tFind0 = performance.now();
-    let pick = initPick({
-      beforeIds,
-      provenPid,
-      launchedPid: lr.pid,
-      allowSoleNewWindow: true, // second Notepad: a sole new exe/UWP window is returned, never owned
-      soleEligible: (w) => Boolean(w.uwp || w.match === "exe"),
-      confirmDelayMs: 100,
-      pollMs: 20,
-      deadline: tFind0 + waitMs,
-      ownership: ownershipLabel(lr),
-    });
-    let res;
-    let delay = 0;
-    let reads = 0;
-    // pid -> true when that process was created by provenPid at/after the call start (one process_info each).
-    const childProven = new Map();
-    const markChildren = async (wins) => {
-      if (!provenPid || !Number.isFinite(lr.call_start_ft_ms)) return wins;
-      for (const w of wins) {
-        if (beforeIds.has(w.hwnd) || w.pid === provenPid || !Number.isInteger(w.pid)) continue;
-        if (!childProven.has(w.pid)) {
-          const pi = await winWorker.call("process_info", { pid: w.pid }, 3000, { soft: true }).catch(() => null);
-          childProven.set(w.pid, Boolean(pi?.exists && pi.parent_pid === provenPid && pi.created_ft_ms >= lr.call_start_ft_ms));
-        }
-      }
-      return wins.map((w) => (childProven.get(w.pid) ? { ...w, childOfProven: true } : w));
-    };
-    for (;;) {
-      if (delay > 0) await sleep(delay);
-      const after = await winWorker.call("list_windows", { app: listApp, include_minimized: false, include_monitors: false });
-      reads++;
-      const wins = after?.ok ? await markChildren(after.windows || []) : null;
-      res = pickStep(pick, { now: performance.now(), windows: wins });
-      pick = res.state;
-      if (res.verdict !== "pending") break;
-      delay = res.nextDelayMs;
-    }
-    phases.find_ms = Math.round(performance.now() - tFind0);
-    phases.find_reads = reads;
-
-    if (res.verdict !== "target") {
-      // 1a: restore only when the foreground window is new and its (UWP-resolved) pid is the process we created.
-      // This also covers untitled splashes and name mismatches that list_windows never returns.
-      const fg = await foregroundInfo();
-      let focusRestored = false;
-      if (timeoutRestoreAllowed({ fg, fgBefore, beforeIds, provenPid, seenInPidCount: pick.seenInPid.size })) {
-        const rr = await winWorker.call("restore_foreground", { hwnd: fgBefore, expected: fg.hwnd }).catch(() => null);
-        focusRestored = Boolean(rr?.restored);
-      }
-      const fgAfter = focusRestored ? await foregroundHwnd() : fg ? fg.hwnd : null;
-      const changed = fgBefore === null || fgAfter === null ? null : fgBefore !== fgAfter;
-      // Late windows: watch only a process this call demonstrably created, bound to ONE confirmed hwnd.
-      if (provenPid && pick.seenInPid.size <= 1) {
-        watchLaunch({ fgBefore, pid: provenPid, boundHwnd: null, seenHwnds: [...pick.seenInPid], beforeIds, ms: watchMs, park: parkOn, agentDevice: agent.device });
-      }
-      const cands = pick.lastAmbiguous || pick.lastNew || [];
-      return {
-        ok: false,
-        error: res.verdict === "ambiguous"
-          ? `Several new "${app}" windows appeared; not guessing which is ours.`
-          : `Window for "${app}" did not appear within ${Math.round(waitMs / 1000)}s (slow app? pass wait_ms)`,
-        candidates: cands.map((w) => ({ hwnd: w.hwnd, title: w.title, exe: w.exe })),
-        owned: false,
-        focus_changed: changed,
-        ...(focusRestored ? { focus_restored: true, focus_stolen_briefly: true } : changed ? { focus_note: unprovenNote } : {}),
-        phases_ms: phases,
-      };
-    }
-    target = res.target;
-    ownedByLaunch = res.owned;
-    ownership = res.ownership && target.childOfProven ? `${res.ownership}_child` : res.ownership;
-    if (ownedByLaunch) ownedHwnds.set(target.hwnd, target.pid);
-  }
-
-  let focusRestored = false;
-  if (ownedByLaunch) {
-    focusRestored = await giveFocusBack(target.hwnd);
-    // Bound to this one hwnd: guards its focus for watch_ms; later windows of the pid are never touched.
-    watchLaunch({ fgBefore, pid: target.pid, boundHwnd: target.hwnd, beforeIds, ms: watchMs, park: parkOn, agentDevice: agent.device });
-  }
-
-  // placement_ok: null when parking is off/not configured (the window stays where Windows put it).
-  // With a park frame, "placed" means inside that frame (8px slack for invisible borders), not just on its monitor.
-  const inFrame = (b, fr) => Boolean(b && fr && b.x >= fr.x - 8 && b.y >= fr.y - 8 &&
-    b.x + b.width <= fr.x + fr.width + 8 && b.y + b.height <= fr.y + fr.height + 8);
-  const onAgent = agent.frame ? inFrame(target.bounds, agent.frame) : agent.device ? target.monitor === agent.device : null;
-  let placement = { parked: false, ok: parkOn ? onAgent : null };
-  if (parkOn && (ownedByLaunch || park_existing) && onAgent !== true) {
-    const tPark0 = performance.now();
-    const fr = await winWorker.call("set_frame", { hwnd: target.hwnd, park: true });
-    phases.park_ms = Math.round(performance.now() - tPark0);
-    placement = { parked: true, ok: Boolean(fr.ok) && (agent.frame ? fr.matched !== false || inFrame(fr.bounds, agent.frame) : true), bounds: fr.bounds, monitor: fr.monitor, error: fr.ok ? undefined : fr.error };
-  }
-
-  const tTree0 = performance.now();
-  const tree = await winWorker.call("get_tree", {
-    hwnd: target.hwnd,
-    query,
-    max_elements,
-    max_depth,
-  });
-  phases.tree_ms = Math.round(performance.now() - tTree0);
-  if (ownedByLaunch) focusRestored = (await giveFocusBack(target.hwnd)) || focusRestored;
-  const fgAfter = await foregroundHwnd();
-  const focusChanged = fgBefore === null || fgAfter === null ? null : fgBefore !== fgAfter;
-
-  return {
-    ok: Boolean(tree.ok),
-    ...(tree.ok ? {} : { error: tree.error }),
-    elapsed_ms: Math.round(performance.now() - t0),
-    launched,
-    ...(launched ? { owned: ownedByLaunch, ...(ownership ? { ownership } : {}), launch_method: launchMethod } : {}),
-    ...(launched && !ownedByLaunch && focusChanged ? { focus_note: unprovenNote } : {}),
-    phases_ms: phases,
-    placement_ok: placement.ok,
-    ...(placement.parked && !placement.ok
-      ? { warning: `Window did not land in the park area${agent.device ? ` on ${agent.device}` : ""}${placement.error ? `: ${placement.error}` : ""}`, bounds: placement.bounds }
-      : {}),
-    focus_changed: focusChanged,
-    ...(focusRestored ? { focus_restored: true, focus_stolen_briefly: true } : {}),
-    hwnd: target.hwnd,
-    pid: target.pid,
-    title: tree.title || target.title,
-    snapshot_id: tree.snapshot_id,
-    walked: tree.walked,
-    returned: tree.returned,
-    truncated: tree.truncated,
-    markdown: tree.markdown,
-  };
+// The worker call for one win_act step. The checked values are spread LAST, so no step field can retarget the
+// call (a step's own `hwnd` or `expect_pid` is overwritten; an undefined expect_pid is dropped from the JSON).
+export function winStepCall(s, hwnd, expectPid, verify) {
+  const action = String(s?.action || "").toLowerCase();
+  if (action === "set_frame") return ["set_frame", { ...s, hwnd, expect_pid: expectPid }];
+  if (action === "close") return ["close_window", { hwnd, expect_pid: expectPid }];
+  return ["act", { ...s, hwnd, expect_pid: expectPid, verify: verify !== false && s?.verify !== false }];
 }
 
 async function handleWinAct(args, ctx = {}) {
   const t0 = performance.now();
-  const { hwnd, steps = [], observe_diff = true, observe_query = "", allow_user_window = false, verify = true } = args || {};
+  const { steps = [], observe_diff = true, observe_query = "", allow_user_window = false, verify = true } = args || {};
+  const hwnd = Number(args?.hwnd) || 0;
   if (!hwnd) return { ok: false, error: "win_act requires hwnd" };
   const results = [];
   const elapsed = () => Math.round(performance.now() - t0);
@@ -649,31 +470,34 @@ async function handleWinAct(args, ctx = {}) {
     elapsed_ms: elapsed(),
   });
 
+  // Scope (swarm plan step 2), once per call, before the first step. Owned window (hot path): no extra call, the
+  // stored pid becomes expect_pid. Otherwise, when any step changes something: one worker `scope` call decides
+  // self / dialog of ours / another agent's (never allowed) / the user's (only with allow_user_window).
+  // The worker then refuses `window_gone` if the hwnd's resolved pid is no longer expect_pid.
+  let expectPid = ownedHwnds.get(hwnd);
+  if (expectPid === undefined && steps.some(isMutatingStep)) {
+    const sc = await scopeInfo([hwnd]);
+    timing.push({ a: "scope", ...(sc.t || {}) });
+    if (sc.error) return withTiming({ ok: false, code: "scope_unavailable", error: `Scope check failed (${sc.error}); nothing was sent.`, results, elapsed_ms: elapsed() });
+    const d = scopeDecision({ info: sc.windows[0], ownedHwnds, records: sc.records, live: sc.live, allowUserWindow: allow_user_window === true });
+    if (!d.allowed) return withTiming({ ok: false, ...scopeRefusal(d, hwnd), results, elapsed_ms: elapsed() });
+    if (d.register) ownedHwnds.set(hwnd, d.pid); // a dialog of our own app becomes ours
+    expectPid = d.pid;
+  }
+
   for (let i = 0; i < steps.length; i++) {
     if (ctx.isCancelled?.()) {
       return withTiming({ ok: false, cancelled: true, ...effectSummary(), error: `Cancelled before step ${i + 1}`, results, elapsed_ms: elapsed() });
     }
     const s = steps[i];
     const action = String(s?.action || "").toLowerCase();
-    let r;
-    if (action === "set_frame") {
-      r = await winWorker.call("set_frame", { hwnd, ...s });
-    } else if (action === "close") {
-      const owned = await isOwnedWindowLive(hwnd);
-      if (!owned && !allow_user_window) {
-        return withTiming({
-          ok: false,
-          ...effectSummary(),
-          error: "close refused: this window was not opened by this session (pass allow_user_window:true only if the user asked to close it).",
-          results,
-          elapsed_ms: elapsed(),
-        });
-      }
-      r = await winWorker.call("close_window", { hwnd });
-      if (r.ok) ownedHwnds.delete(hwnd);
-    } else {
-      r = await winWorker.call("act", { hwnd, ...s, verify: verify !== false && s.verify !== false });
-    }
+    const [cmd, params] = winStepCall(s, hwnd, expectPid, verify);
+    const r = await winWorker.call(cmd, params);
+    if (r?.code === "window_gone") ownedHwnds.delete(hwnd);
+    // WM_CLOSE is only a request: a "Save changes?" prompt can keep the window alive, and that prompt (rooted
+    // at this window) must stay ours. Drop ownership only when the window is already gone; a dead hwnd left in
+    // the map is harmless (every act carries expect_pid, so a reused hwnd is refused as window_gone).
+    if (cmd === "close_window" && r?.ok && r.already_closed) ownedHwnds.delete(hwnd);
     takeLate(r);
     results.push(r);
     const stepTiming = { a: action, ...(r?.__t || {}) };
@@ -721,50 +545,6 @@ export function collectTiming(name, res) {
     return out.length ? out : undefined;
   }
   return res.__timing;
-}
-
-// Not awaited: for `ms` after a launch, guard ONE window of a process this call demonstrably created.
-// - boundHwnd given (the open proved ownership): only that hwnd's focus is guarded.
-// - boundHwnd null (win_open timed out): watch the created pid; exactly one distinct new hwnd must exist for
-//   the full confirm interval before the first registration, park or restore (lib/launch-pick.mjs lateBindStep).
-//   A second hwnd during the confirm leaves both untouched; an hwnd arriving after binding is never touched.
-// Hands focus back at most once (never while the user is actively giving input).
-function watchLaunch({ fgBefore, pid, boundHwnd, seenHwnds = [], beforeIds, ms, park, agentDevice, confirmDelayMs = 100 }) {
-  if (!pid || ms <= 0) return;
-  const end = performance.now() + ms;
-  let bind = initLateBind({ beforeIds, confirmDelayMs, boundHwnd, seenHwnds });
-
-  (async () => {
-    while (performance.now() < end) {
-      await sleep(bind.phase === "confirm" ? 50 : 200);
-      let wl = null;
-      if (bind.phase !== "bound") {
-        wl = await winWorker.call("list_windows", { pid, include_minimized: false, include_monitors: false }, 5000, { soft: true }).catch(() => null);
-      }
-      const r = lateBindStep(bind, { now: performance.now(), windows: wl ? (wl.ok ? wl.windows || [] : null) : [] });
-      bind = r.state;
-      if (r.action === "abandon") return;
-      if (r.action === "wait") continue;
-      const hwnd = bind.hwnd;
-      if (r.action === "bind") {
-        const w = (wl?.windows || []).find((x) => x.hwnd === hwnd);
-        ownedHwnds.set(hwnd, pid);
-        if (park && w && !(agentDevice && w.monitor === agentDevice)) {
-          // Big windows fill the park area; small ones (dialogs, splash) keep their size, centred in it.
-          const big = w.bounds && w.bounds.width >= 800 && w.bounds.height >= 600;
-          await winWorker.call("set_frame", { hwnd, park: true, keep_size: !big }, 5000, { soft: true }).catch(() => null);
-        }
-      }
-      if (!fgBefore) continue;
-      const now = await foregroundHwnd();
-      if (now && now === hwnd && now !== fgBefore) {
-        const rr = await winWorker
-          .call("restore_foreground", { hwnd: fgBefore, expected: now, min_idle_ms: 200 }, 5000, { soft: true })
-          .catch(() => null);
-        if (rr?.restored) return; // handed back once: done
-      }
-    }
-  })().catch(() => {});
 }
 
 async function handleWebOpen(args) {
@@ -836,7 +616,7 @@ async function dispatchTool(name, args = {}, ctx = {}) {
     case "win_list":
       return winWorker.call("list_windows", { include_minimized: false, ...args });
     case "win_open":
-      return handleWinOpen(args);
+      return winOpen.handleWinOpen(args);
     case "win_tree":
       return winWorker.call("get_tree", args);
     case "win_act":

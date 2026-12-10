@@ -40,6 +40,7 @@ namespace FastWinCua
         public const uint CWP_SKIPINVISIBLE = 0x0001;
         public const uint GW_HWNDPREV = 3;
         public const uint GA_ROOT = 2;
+        public const uint GA_ROOTOWNER = 3;
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const uint MF_DISABLED_OR_GRAYED = 0x0003;
@@ -213,6 +214,12 @@ namespace FastWinCua
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint first, uint last, uint remove);
         [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hwnd);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr CreateFileMapping(IntPtr file, IntPtr attrs, uint protect, uint sizeHigh, uint sizeLow, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr MapViewOfFile(IntPtr map, uint access, uint offHigh, uint offLow, UIntPtr bytes);
+        [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
+        [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
         public delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, IntPtr rect, IntPtr data);
         [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
@@ -307,15 +314,56 @@ namespace FastWinCua
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const int DWMWA_CLOAKED = 14;
 
+        // DWMWA_EXTENDED_FRAME_BOUNDS is always in physical pixels, but this worker runs system-DPI-aware, so on a
+        // monitor whose DPI differs from the system DPI every other rect (GetWindowRect, burst points) is scaled.
+        // The DWM rect is mapped into this thread's space through the window rect read both ways; equal rects
+        // (same DPI, or a per-monitor-aware caller) return it unchanged. Found by tests/live-swarm.mjs: a burst in
+        // the bottom park slot on a 100% monitor (system 125%) was refused point_outside.
         public static bool GetVisibleWindowRect(IntPtr hwnd, out RECT rect)
         {
             try
             {
-                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) == 0)
+                RECT dwm;
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out dwm, Marshal.SizeOf(typeof(RECT))) == 0)
+                {
+                    rect = dwm;
+                    RECT win, phys;
+                    if (!GetWindowRect(hwnd, out win) || !GetPhysicalWindowRect(hwnd, out phys)) return true;
+                    rect = MapPhysicalRect(dwm, phys, win);
                     return true;
+                }
             }
             catch { }
             return GetWindowRect(hwnd, out rect);
+        }
+
+        [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        internal static bool GetPhysicalWindowRect(IntPtr hwnd, out RECT rect)
+        {
+            rect = new RECT();
+            IntPtr old;
+            try { old = SetThreadDpiAwarenessContext(new IntPtr(-4)); } // PER_MONITOR_AWARE_V2
+            catch (EntryPointNotFoundException) { return false; }
+            if (old == IntPtr.Zero) return false;
+            try { return GetWindowRect(hwnd, out rect); }
+            finally { SetThreadDpiAwarenessContext(old); }
+        }
+
+        // `r` (physical) mapped into the space of `win`, the same window's rect that `phys` is in physical pixels.
+        internal static RECT MapPhysicalRect(RECT r, RECT phys, RECT win)
+        {
+            if (phys.Left == win.Left && phys.Top == win.Top && phys.Right == win.Right && phys.Bottom == win.Bottom) return r;
+            int pw = phys.Right - phys.Left, ph = phys.Bottom - phys.Top;
+            if (pw <= 0 || ph <= 0) return r;
+            double sx = (double)(win.Right - win.Left) / pw, sy = (double)(win.Bottom - win.Top) / ph;
+            return new RECT
+            {
+                Left = win.Left + (int)Math.Round((r.Left - phys.Left) * sx),
+                Top = win.Top + (int)Math.Round((r.Top - phys.Top) * sy),
+                Right = win.Right + (int)Math.Round((r.Right - phys.Right) * sx),
+                Bottom = win.Bottom + (int)Math.Round((r.Bottom - phys.Bottom) * sy)
+            };
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -498,8 +546,22 @@ namespace FastWinCua
             if (hwnd == IntPtr.Zero) return 0;
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            uint uwp = UwpAppPid(hwnd);
-            return uwp != 0 ? uwp : pid;
+            return ResolvePid(pid, UwpAppPid(hwnd));
+        }
+
+        // The hosted app's pid when a UWP frame resolves to one, else the window's own (raw) pid.
+        public static uint ResolvePid(uint rawPid, uint uwpPid)
+        {
+            return uwpPid != 0 ? uwpPid : rawPid;
+        }
+
+        // A UWP frame whose hosted app cannot be resolved right now (its CoreWindow is detached while the app is
+        // minimized or suspended): ResolvedWindowPid falls back to ApplicationFrameHost's pid for it.
+        public static bool IsUnresolvedUwpFrame(IntPtr hwnd)
+        {
+            var cls = new StringBuilder(64);
+            GetClassName(hwnd, cls, cls.Capacity);
+            return cls.ToString() == "ApplicationFrameWindow" && UwpAppPid(hwnd) == 0;
         }
     }
 
@@ -928,7 +990,7 @@ namespace FastWinCua
     internal sealed class MonitorDesc
     {
         public IntPtr Handle;
-        public string Device;   // short form, e.g. "DISPLAY5"
+        public string Device;   // short form, e.g. "DISPLAY2"
         public Native.RECT Bounds, Work;
         public bool Primary;
         public double Scale;
@@ -997,6 +1059,293 @@ namespace FastWinCua
         }
     }
 
+    // Swarm plan step 3: a small named shared-memory block of Int64 slots. Slot 0 is a sequence counter: the writer
+    // (always under the RealPointer lock) makes it odd before writing and even after, so a reader without the lock
+    // retries while it is odd or changed during the read.
+    internal sealed class SeqBlock
+    {
+        private readonly IntPtr _view;
+        public readonly int Slots;
+
+        public SeqBlock(string name, int slots)
+        {
+            Slots = slots;
+            IntPtr map = Native.CreateFileMapping(new IntPtr(-1), IntPtr.Zero, 0x04 /* PAGE_READWRITE */, 0, (uint)(8 * (slots + 1)), name);
+            if (map == IntPtr.Zero) throw new InvalidOperationException("CreateFileMapping " + name + " failed (" + Marshal.GetLastWin32Error() + ")");
+            _view = Native.MapViewOfFile(map, 0x0006 /* FILE_MAP_READ | FILE_MAP_WRITE */, 0, 0, UIntPtr.Zero);
+            if (_view == IntPtr.Zero) throw new InvalidOperationException("MapViewOfFile " + name + " failed (" + Marshal.GetLastWin32Error() + ")");
+        }
+
+        public long[] Read()
+        {
+            var v = new long[Slots];
+            for (int tries = 0; tries < 2000; tries++)
+            {
+                long s1 = Marshal.ReadInt64(_view, 0);
+                if ((s1 & 1) != 0) { Thread.SpinWait(20); continue; }
+                Thread.MemoryBarrier();
+                for (int i = 0; i < Slots; i++) v[i] = Marshal.ReadInt64(_view, 8 * (i + 1));
+                Thread.MemoryBarrier();
+                if (Marshal.ReadInt64(_view, 0) == s1) return v;
+            }
+            return new long[Slots]; // a writer died mid-write: read as empty until the next write
+        }
+
+        public void Write(long[] v)
+        {
+            long s = Marshal.ReadInt64(_view, 0);
+            if ((s & 1) != 0) s++; // a writer died mid-write
+            Marshal.WriteInt64(_view, 0, s + 1);
+            Thread.MemoryBarrier();
+            for (int i = 0; i < Slots; i++) Marshal.WriteInt64(_view, 8 * (i + 1), v[i]);
+            Thread.MemoryBarrier();
+            Marshal.WriteInt64(_view, 0, s + 2);
+        }
+    }
+
+    // Swarm plan step 3: the one real cursor, taken in turns by every FastWinCUA worker on this desktop.
+    // `RealPointer` is a named mutex (re-entrant on its owning thread); `PointerHolder` and `LastBurst` are the shared
+    // blocks. The name prefix is a parameter so --selftest runs on private names.
+    internal sealed class PointerState
+    {
+        // PointerHolder slots. "cur" = the holder now (meaningful while ACTIVE); "prev" = the last burst that sent input.
+        // GEN counts holder acquires (the current or latest burst's generation); USER_GEN is the latest generation
+        // whose burst ended user_intervened.
+        public const int H_LABEL = 0, H_PID = 1, H_END = 2, H_BUTTON = 3, H_ACTIVE = 4, H_CUR_ROOT = 5, H_CUR_BASE = 6,
+            H_CUR_ADOPT = 7, H_PREV_ROOT = 8, H_PREV_BASE = 9, H_PREV_ADOPT = 10, H_GEN = 11, H_PREV_GEN = 12,
+            H_USER_GEN = 13, H_SLOTS = 14;
+        // LastBurst slots. GEN = the generation of the burst that published the record.
+        public const int L_VALID = 0, L_TICK = 1, L_X = 2, L_Y = 3, L_FG = 4, L_GEN = 5, L_SLOTS = 6;
+        // An ACTIVE flag this far past its holder's expected end belongs to a holder that died (unlocked readers only).
+        public const long StaleActiveMs = 3000;
+
+        private static readonly long MyPid = Process.GetCurrentProcess().Id;
+        public readonly Mutex Lock;
+        public readonly SeqBlock Holder, Last;
+        private int _ownerThread, _depth;
+        private bool _outerHolder;
+        private long[] _h; // the owner's working copy of the holder block
+
+        public PointerState(string prefix)
+        {
+            Lock = new Mutex(false, prefix + "RealPointer");
+            Holder = new SeqBlock(prefix + "PointerHolder", H_SLOTS);
+            Last = new SeqBlock(prefix + "LastBurst", L_SLOTS);
+        }
+
+        public sealed class Grant
+        {
+            public bool Ok, Reentrant, Abandoned, Waited;
+            public long WaitedMs;
+            public string BusyAgent;
+            public long BusyRemainingMs = -1;
+            public long WaitTick = -1;   // last-input tick when the wait began (contended + onWait only; -1 = unknown)
+            public long WaitGen;         // the active holder's generation then (0 = none)
+            public long BusyEndMs;       // the active holder's published expected end then (0 = none)
+        }
+
+        public bool HeldByMe { get { return _depth > 0 && _ownerThread == Thread.CurrentThread.ManagedThreadId; } }
+
+        public static string AgentName(long[] h)
+        {
+            return h[H_LABEL] > 0 ? "A" + h[H_LABEL] : h[H_PID] > 0 ? "pid " + h[H_PID] : null;
+        }
+
+        // asHolder: a burst (publishes itself in the holder block); otherwise a foreground restore (lock only).
+        // budget: refuse at once when the holder's published expected end is further away than waitMs.
+        // onWait: read the last-input tick when a wait begins (contended path only), for a deferred hand-back.
+        public Grant Acquire(int waitMs, bool asHolder, bool budget, long labelNum, long expectedMs, Action<uint> buttonUp,
+            Func<uint?> onWait = null)
+        {
+            var g = new Grant();
+            if (HeldByMe) { _depth++; g.Ok = true; g.Reentrant = true; return g; }
+            var sw = Stopwatch.StartNew();
+            if (!TryWait(0, g))
+            {
+                g.Waited = true;
+                long[] h = Holder.Read();
+                if (onWait != null)
+                {
+                    uint? t = onWait();
+                    g.WaitTick = t.HasValue ? (long)t.Value : -1L;
+                    if (h[H_ACTIVE] != 0) { g.WaitGen = h[H_GEN]; g.BusyEndMs = h[H_END]; }
+                }
+                long remaining = h[H_END] - (long)Native.GetTickCount64();
+                if (budget && h[H_ACTIVE] != 0 && remaining > waitMs)
+                {
+                    g.BusyAgent = AgentName(h);
+                    g.BusyRemainingMs = remaining;
+                    return g;
+                }
+                bool got = TryWait(waitMs, g);
+                g.WaitedMs = sw.ElapsedMilliseconds;
+                if (!got) { g.BusyAgent = AgentName(Holder.Read()); return g; }
+            }
+            _ownerThread = Thread.CurrentThread.ManagedThreadId;
+            _depth = 1;
+            _outerHolder = asHolder;
+            g.Ok = true;
+            _h = Holder.Read();
+            bool dirty = false;
+            if (g.Abandoned)
+            {
+                // The holder died mid-burst: lift its button, and its ACTIVE flag counts as clear.
+                if (_h[H_BUTTON] != 0 && buttonUp != null) buttonUp((uint)_h[H_BUTTON]);
+                if (_h[H_ACTIVE] != 0 && _h[H_CUR_ROOT] != 0) MoveCurToPrev(false);
+                _h[H_BUTTON] = 0;
+                _h[H_ACTIVE] = 0;
+                dirty = true;
+            }
+            if (asHolder)
+            {
+                _h[H_GEN]++;
+                _h[H_LABEL] = labelNum;
+                _h[H_PID] = MyPid;
+                _h[H_END] = (long)Native.GetTickCount64() + expectedMs;
+                _h[H_BUTTON] = 0;
+                _h[H_ACTIVE] = 1;
+                _h[H_CUR_ROOT] = _h[H_CUR_BASE] = _h[H_CUR_ADOPT] = 0;
+                dirty = true;
+            }
+            if (dirty) Holder.Write(_h);
+            return g;
+        }
+
+        private bool TryWait(int ms, Grant g)
+        {
+            try { return Lock.WaitOne(ms); }
+            catch (AbandonedMutexException) { g.Abandoned = true; return true; }
+        }
+
+        private void MoveCurToPrev(bool adoptable)
+        {
+            _h[H_PREV_ROOT] = _h[H_CUR_ROOT];
+            _h[H_PREV_BASE] = _h[H_CUR_BASE];
+            _h[H_PREV_ADOPT] = adoptable ? 1 : 0;
+            _h[H_PREV_GEN] = _h[H_GEN];
+            _h[H_CUR_ROOT] = _h[H_CUR_BASE] = _h[H_CUR_ADOPT] = 0;
+        }
+
+        public void Release(Grant g)
+        {
+            if (g == null || !g.Ok || !HeldByMe) return;
+            if (--_depth > 0) return;
+            if (_outerHolder)
+            {
+                // ACTIVE is cleared just before release; a burst that sent input becomes the previous holder.
+                if (_h[H_CUR_ROOT] != 0) MoveCurToPrev(_h[H_CUR_ADOPT] != 0);
+                _h[H_ACTIVE] = 0;
+                _h[H_BUTTON] = 0;
+                Holder.Write(_h);
+            }
+            _ownerThread = 0;
+            _outerHolder = false;
+            Lock.ReleaseMutex();
+        }
+
+        // Owner-only writes (called under the lock by the burst that holds it).
+        public void BeginInput(IntPtr targetRoot, IntPtr baseline, bool adoptable = true)
+        {
+            if (!HeldByMe) return;
+            _h[H_CUR_ROOT] = targetRoot.ToInt64();
+            _h[H_CUR_BASE] = baseline.ToInt64();
+            _h[H_CUR_ADOPT] = adoptable ? 1 : 0;
+            Holder.Write(_h);
+            Last.Write(new long[L_SLOTS]); // invalidated right before this burst's first SendInput
+        }
+
+        public void SetButton(uint upFlag)
+        {
+            if (!HeldByMe || _h[H_BUTTON] == upFlag) return;
+            _h[H_BUTTON] = upFlag;
+            Holder.Write(_h);
+        }
+
+        public void SetAdoptable(bool adoptable)
+        {
+            if (!HeldByMe || (_h[H_CUR_ADOPT] != 0) == adoptable) return;
+            _h[H_CUR_ADOPT] = adoptable ? 1 : 0;
+            Holder.Write(_h);
+        }
+
+        public void PublishLast(uint tick, Native.POINT cursor, IntPtr fg)
+        {
+            if (!HeldByMe) return;
+            Last.Write(new long[] { 1, tick, cursor.X, cursor.Y, fg.ToInt64(), _h[H_GEN] });
+        }
+
+        // This burst ended user_intervened: a baseline adopted from it is stale (see UserChose).
+        public void MarkUserIntervened()
+        {
+            if (!HeldByMe || _h[H_USER_GEN] == _h[H_GEN]) return;
+            _h[H_USER_GEN] = _h[H_GEN];
+            Holder.Write(_h);
+        }
+
+        // The baseline rule (plan step 3, BaselineForeground): another agent's burst target in front is reported as
+        // that burst's baseline. Current holder: only while ACTIVE (and adoptable). Previous holder: only if adoptable
+        // and no input since its published burst. Matched by root hwnd (GA_ROOTOWNER), never by pid. Pure.
+        public static IntPtr BaselineFor(IntPtr fg, IntPtr fgRoot, long[] h, long[] last, uint? tickNow, long nowMs, bool selfHolder)
+        {
+            long gen;
+            return BaselineFor(fg, fgRoot, h, last, tickNow, nowMs, selfHolder, out gen);
+        }
+
+        // gen: the adopted holder's generation (0 = not adopted).
+        public static IntPtr BaselineFor(IntPtr fg, IntPtr fgRoot, long[] h, long[] last, uint? tickNow, long nowMs, bool selfHolder,
+            out long gen)
+        {
+            gen = 0;
+            if (fg == IntPtr.Zero || fgRoot == IntPtr.Zero) return fg;
+            long root = fgRoot.ToInt64();
+            bool active = h[H_ACTIVE] != 0 && nowMs <= h[H_END] + StaleActiveMs;
+            if (!selfHolder && active && h[H_CUR_ROOT] != 0 && h[H_CUR_ROOT] == root && h[H_CUR_ADOPT] != 0 && h[H_CUR_BASE] != 0)
+            {
+                gen = h[H_GEN];
+                return new IntPtr(h[H_CUR_BASE]);
+            }
+            if (h[H_PREV_ADOPT] != 0 && h[H_PREV_ROOT] != 0 && h[H_PREV_ROOT] == root && h[H_PREV_BASE] != 0 &&
+                last[L_VALID] != 0 && tickNow.HasValue && (uint)last[L_TICK] == tickNow.Value)
+            {
+                gen = h[H_PREV_GEN];
+                return new IntPtr(h[H_PREV_BASE]);
+            }
+            return fg;
+        }
+
+        // Restore re-check under the lock (swarm review fix): input since `sinceTick` counts as a burst's own only when
+        // the LastBurst record was published by generation `sinceGen` and still matches the tick. -1 = tick unknown.
+        public static bool InputSince(long[] last, uint? tickNow, long sinceTick, long sinceGen)
+        {
+            if (!tickNow.HasValue || sinceTick < 0) return true;
+            if (tickNow.Value == (uint)sinceTick) return false;
+            return !(sinceGen > 0 && last[L_VALID] != 0 && last[L_GEN] == sinceGen && (uint)last[L_TICK] == tickNow.Value);
+        }
+
+        // The adopted holder's burst ended user_intervened: the user chose the window that was in front at adoption.
+        public static bool UserChose(long[] h, long gen)
+        {
+            return gen > 0 && h[H_USER_GEN] == gen;
+        }
+
+        // Input is discounted as a burst's own only when tick, cursor and foreground all equal the LastBurst snapshot.
+        public static bool OnlyOurLastBurst(long[] snap, uint? tick, bool haveCursor, Native.POINT cur, IntPtr baseline)
+        {
+            return snap != null && snap[L_VALID] != 0 && tick.HasValue && (uint)snap[L_TICK] == tick.Value && haveCursor &&
+                Math.Abs(cur.X - snap[L_X]) <= 2 && Math.Abs(cur.Y - snap[L_Y]) <= 2 &&
+                baseline != IntPtr.Zero && baseline.ToInt64() == snap[L_FG];
+        }
+
+        // Publish a LastBurst record only when the stroke settled cleanly, focus is back on the baseline, nothing is
+        // held and no input arrived since the settled (or post-Alt) tick.
+        public static bool ShouldPublish(bool settledCursorOk, string policy, IntPtr fgNow, IntPtr baseline, bool anyHeld,
+            uint? tickNow, uint? tickPub)
+        {
+            return settledCursorOk && policy == "none" && baseline != IntPtr.Zero && fgNow == baseline && !anyHeld &&
+                tickNow.HasValue && tickPub.HasValue && tickNow.Value == tickPub.Value;
+        }
+    }
+
     internal static class Program
     {
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
@@ -1006,40 +1355,122 @@ namespace FastWinCua
         private static readonly Dictionary<long, WindowRows> RowsByHwnd = new Dictionary<long, WindowRows>();
         private static readonly ConcurrentDictionary<long, ScreenshotMeta> ScreenshotByHwnd = new ConcurrentDictionary<long, ScreenshotMeta>();
         private static int _snapSeq = 0;
-        private static uint? _lastBurstInputTick = null;
-        private static Native.POINT _lastBurstCursor;
-        private static bool _hasLastBurstCursor = false;
-        private static IntPtr _lastBurstFg = IntPtr.Zero;
         private const int MaxSnapshots = 16;
         private const int ActionTimeoutMs = 1500;
         private const int MaxUiaWorkers = 8;
         private static readonly ConcurrentQueue<UiaWorker> IdleUiaWorkers = new ConcurrentQueue<UiaWorker>();
         private static int _uiaWorkers;
 
-        // Agent display (lib/agent-display.mjs passes these). Unset = no monitor assumptions at all.
-        private static string AgentDevice;          // e.g. "DISPLAY5", or null
-        private static Native.RECT? ParkFrame;      // exact frame for parked windows (physical px), or null
+        // No monitor is configured in the worker: placement is per call (win_open/web_open `monitor`, resolved in JS
+        // to an explicit set_frame rect). The worker never assumes a monitor.
 
-        private static void LoadAgentDisplay()
+        // Agent identity (swarm plan step 1). Only a worker started with --agent (fastwincua-mcp's) claims a label:
+        // the named kernel mutex Local\FastWinCUA.Agent.A{n}, held for the process lifetime. Windows frees the name
+        // when the process dies, so liveness of another label is just "does its mutex still exist".
+        private static string AgentLabel;           // e.g. "A1", or null (not an agent worker)
+        private static Mutex AgentMutex;            // never released; kept referenced so it is not collected
+        private const int MaxAgentLabels = 99;
+        private const string AgentMutexPrefix = @"Local\FastWinCUA.Agent.";
+        private static readonly Regex AgentLabelRe = new Regex(@"^A([1-9][0-9]?)$");
+
+        // The wanted label (FASTWINCUA_AGENT, or the label before a worker restart) if free, else the lowest free one.
+        private static string ClaimAgentLabel(string wanted)
         {
-            string dev = (Environment.GetEnvironmentVariable("FASTWINCUA_AGENT_DISPLAY") ?? "").Trim();
-            if (dev.StartsWith(@"\\.\")) dev = dev.Substring(4);
-            dev = dev.ToUpperInvariant();
-            AgentDevice = Regex.IsMatch(dev, @"^DISPLAY\d+$") ? dev : null;
-
-            ParkFrame = null;
-            string fr = (Environment.GetEnvironmentVariable("FASTWINCUA_PARK_FRAME") ?? "").Trim();
-            string[] parts = fr.Split(',');
-            if (parts.Length == 4)
+            var order = new List<int>();
+            var m = AgentLabelRe.Match((wanted ?? "").Trim().ToUpperInvariant());
+            if (m.Success) order.Add(int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
+            for (int n = 1; n <= MaxAgentLabels; n++) if (!order.Contains(n)) order.Add(n);
+            foreach (int n in order)
             {
-                int x, y, w, h;
-                if (int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out x) &&
-                    int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out y) &&
-                    int.TryParse(parts[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out w) &&
-                    int.TryParse(parts[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out h) &&
-                    w >= 200 && h >= 200)
-                    ParkFrame = new Native.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h };
+                string label = "A" + n.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    bool created;
+                    var mx = new Mutex(true, AgentMutexPrefix + label, out created);
+                    if (created) { AgentMutex = mx; return label; }
+                    mx.Dispose();
+                }
+                catch (UnauthorizedAccessException) { } // held by a process we cannot open: taken
             }
+            return null;
+        }
+
+        // Another agent's label is live while its mutex exists. The handle is disposed at once.
+        private static bool AgentLabelLive(string label)
+        {
+            if (label == null || !AgentLabelRe.IsMatch(label)) return false;
+            if (label == AgentLabel) return true;
+            try
+            {
+                Mutex mx;
+                if (!Mutex.TryOpenExisting(AgentMutexPrefix + label, out mx)) return false;
+                mx.Dispose();
+                return true;
+            }
+            catch (UnauthorizedAccessException) { return true; } // exists, just not openable by us
+        }
+
+        private static long AgentLabelNum()
+        {
+            var m = AgentLabelRe.Match(AgentLabel ?? "");
+            return m.Success ? long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+        }
+
+        // Swarm plan step 3: the shared real-pointer lock and its blocks, opened on first use.
+        private static PointerState _pointer;
+        private static readonly object PointerInitLock = new object();
+        private static PointerState Pointer
+        {
+            get
+            {
+                if (_pointer == null)
+                    lock (PointerInitLock) { if (_pointer == null) _pointer = new PointerState(@"Local\FastWinCUA."); }
+                return _pointer;
+            }
+        }
+
+        private static IntPtr RootOwner(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return hwnd;
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOTOWNER);
+            return root == IntPtr.Zero ? hwnd : root;
+        }
+
+        // One rule for every baseline capture (acts, launches, web guards): see PointerState.BaselineFor. selfHolder:
+        // the burst that holds the lock reads its own baseline with the previous-holder rule only.
+        private static IntPtr BaselineForeground(IntPtr fg, bool selfHolder = false)
+        {
+            Adoption adopt;
+            return BaselineForeground(fg, out adopt, selfHolder);
+        }
+
+        // An adopted baseline carries the holder generation it came from, the tick then and the raw foreground, so
+        // the restore can re-check it under the lock (swarm review fix). Null when the baseline is the foreground.
+        private sealed class Adoption
+        {
+            public long Gen, Tick;   // Tick -1 = unknown
+            public IntPtr Raw;
+        }
+
+        private static IntPtr BaselineForeground(IntPtr fg, out Adoption adopt, bool selfHolder = false)
+        {
+            adopt = null;
+            if (fg == IntPtr.Zero) return fg;
+            var ps = Pointer;
+            uint? tick = Native.LastInputTick();
+            long gen;
+            IntPtr b = PointerState.BaselineFor(fg, RootOwner(fg), ps.Holder.Read(), ps.Last.Read(), tick,
+                (long)Native.GetTickCount64(), selfHolder, out gen);
+            if (b == fg || !Native.IsWindow(b)) return fg;
+            adopt = new Adoption { Gen = gen, Tick = tick.HasValue ? (long)tick.Value : -1L, Raw = fg };
+            return b;
+        }
+
+        // A burst holder that died with a button down: lift that button where the cursor is now.
+        private static void SendButtonUp(uint upFlag)
+        {
+            var arr = new[] { new Native.MOUSE_ONLY_INPUT { type = Native.INPUT_MOUSE, mi = new Native.MOUSEINPUT { dwFlags = upFlag } } };
+            Native.SendInput(1, arr, Marshal.SizeOf(typeof(Native.MOUSE_ONLY_INPUT)));
         }
 
         [STAThread]
@@ -1053,7 +1484,6 @@ namespace FastWinCua
             bool perMonitorAware = false;
             try { perMonitorAware = Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
             if (!perMonitorAware) Native.SetProcessDPIAware();
-            LoadAgentDisplay();
 
             if (args.Length >= 2 && args[0] == "--launch-bg") // cap: cli.--launch-bg
             {
@@ -1077,12 +1507,96 @@ namespace FastWinCua
             {
                 AumidCache.Start();
                 AppActivator.Warm();
+                // Open the shared pointer blocks and JIT their methods off the command thread, so the first burst
+                // does not pay ~1 ms of first-call cost under the lock (swarm plan step 3).
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        var ps = Pointer;
+                        var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static |
+                            System.Reflection.BindingFlags.DeclaredOnly;
+                        var burstPath = new HashSet<string> { "RunBurst", "RunBurstLocked", "BurstGate", "BurstPreCheck",
+                            "SendBurstCore", "BaselineForeground", "HandleRestoreForeground", "RestoreForegroundLocked", "GuardFocus" };
+                        foreach (var t in new[] { typeof(PointerState), typeof(SeqBlock), typeof(Program) })
+                            foreach (var m in t.GetMethods(flags))
+                                if (!m.IsAbstract && !m.ContainsGenericParameters && (t != typeof(Program) || burstPath.Contains(m.Name)))
+                                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(m.MethodHandle);
+                    }
+                    catch { }
+                });
+            }
+            // cap: cli.--agent (claims an agent label; ping reports it as `agent`)
+            if (Array.IndexOf(args, "--agent") >= 0)
+            {
+                AgentLabel = ClaimAgentLabel(Environment.GetEnvironmentVariable("FASTWINCUA_AGENT"));
             }
 
-            string line;
-            while ((line = Console.ReadLine()) != null)
+            // Swarm plan step 5: stdin is read on its own thread. overlay_point lines go straight to the cursor overlay's
+            // latest-point slot (never stuck behind a burst wait); every other line is queued, in order, to this thread.
+            AgentCursor.Configure(AgentLabel);
+            var queue = new BlockingCollection<string>();
+            var reader = new Thread(() => ReadCommands(Console.In, OverlayLine, queue)) { IsBackground = true, Name = "stdin" };
+            reader.Start();
+            foreach (string line in queue.GetConsumingEnumerable()) RunCommandLine(line);
+            AgentCursor.Shutdown();
+            return 0;
+        }
+
+        // The stdin reader (swarm plan step 5). `overlay` takes an overlay_point line (true = handled, never queued);
+        // a cheap substring test keeps every other line off the JSON parser here.
+        internal static void ReadCommands(TextReader input, Func<string, bool> overlay, BlockingCollection<string> queue)
+        {
+            try
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                string line;
+                while ((line = input.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    if (line.IndexOf("\"overlay_point\"", StringComparison.Ordinal) >= 0 && overlay(line)) continue;
+                    queue.Add(line);
+                }
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally { queue.CompleteAdding(); }
+        }
+
+        // cap: overlay_point ({cmd:"overlay_point", params:{x, y}} in physical screen px, no id, no reply; agent workers draw it)
+        private static bool OverlayLine(string line)
+        {
+            bool hasPoint;
+            int x, y;
+            if (!ParseOverlayPoint(line, out hasPoint, out x, out y)) return false;
+            if (hasPoint) AgentCursor.PostPhysical(x, y);
+            return true;
+        }
+
+        // True when the line is an overlay_point message (even a malformed one, which is dropped: hasPoint false).
+        internal static bool ParseOverlayPoint(string line, out bool hasPoint, out int x, out int y)
+        {
+            hasPoint = false;
+            x = y = 0;
+            Dictionary<string, object> req;
+            try { req = Json.Deserialize<Dictionary<string, object>>(line); } catch { return false; }
+            if (req == null || GetStr(req, "cmd", "") != "overlay_point") return false;
+            object po;
+            var p = req.TryGetValue("params", out po) ? po as Dictionary<string, object> : null;
+            if (p == null || !p.ContainsKey("x") || !p.ContainsKey("y")) return true;
+            double dx, dy;
+            if (!double.TryParse(Convert.ToString(p["x"], CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out dx) ||
+                !double.TryParse(Convert.ToString(p["y"], CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out dy) ||
+                Math.Abs(dx) > 100000 || Math.Abs(dy) > 100000) return true;
+            x = (int)Math.Round(dx);
+            y = (int)Math.Round(dy);
+            hasPoint = true;
+            return true;
+        }
+
+        private static void RunCommandLine(string line)
+        {
+            {
                 object id = null;
                 try
                 {
@@ -1102,15 +1616,22 @@ namespace FastWinCua
                             result = new Dictionary<string, object>
                             {
                                 { "ok", true }, { "pid", Process.GetCurrentProcess().Id },
-                                { "source_hash", BuildInfo.SourceHash }, { "capabilities", BuildInfo.Capabilities }
+                                { "source_hash", BuildInfo.SourceHash }, { "capabilities", BuildInfo.Capabilities },
+                                { "agent", AgentLabel }
                             };
+                            break;
+                        case "scope":
+                            result = HandleScope(p);
                             break;
                         case "foreground":
                         {
+                            // `hwnd` stays the raw foreground (for "what is in front now" gates); baseline captures use
+                            // `baseline_hwnd` (swarm plan step 3: another agent's burst target reads as its baseline).
                             IntPtr fgw = Native.GetForegroundWindow();
                             result = new Dictionary<string, object>
                             {
-                                { "ok", true }, { "hwnd", fgw.ToInt64() }, { "pid", (int)Native.ResolvedWindowPid(fgw) }, { "idle_ms", Native.IdleMs() }
+                                { "ok", true }, { "hwnd", fgw.ToInt64() }, { "pid", (int)Native.ResolvedWindowPid(fgw) }, { "idle_ms", Native.IdleMs() },
+                                { "baseline_hwnd", BaselineForeground(fgw).ToInt64() } // cap: foreground.baseline_hwnd
                             };
                             break;
                         }
@@ -1169,7 +1690,6 @@ namespace FastWinCua
                     }));
                 }
             }
-            return 0;
         }
 
         // Phase timings (ms, 0.01 resolution) under a hidden "_t" key. The JS client strips "_t" from every
@@ -1253,15 +1773,6 @@ namespace FastWinCua
             return list;
         }
 
-        // The configured agent monitor, or null when none is configured or it is not connected.
-        private static MonitorDesc AgentMonitor()
-        {
-            if (AgentDevice == null) return null;
-            foreach (var m in AllMonitors())
-                if (string.Equals(m.Device, AgentDevice, StringComparison.OrdinalIgnoreCase)) return m;
-            return null;
-        }
-
         private static MonitorDesc MonitorOfRect(Native.RECT r)
         {
             return DescribeMonitor(Native.MonitorFromRect(ref r, Native.MONITOR_DEFAULTTONEAREST));
@@ -1275,32 +1786,10 @@ namespace FastWinCua
                 outList.Add(new Dictionary<string, object>
                 {
                     { "device", m.Device }, { "bounds", RectDict(m.Bounds) }, { "work_area", RectDict(m.Work) },
-                    { "scale", m.Scale }, { "primary", m.Primary },
-                    { "agent", AgentDevice != null && string.Equals(m.Device, AgentDevice, StringComparison.OrdinalIgnoreCase) }
+                    { "scale", m.Scale }, { "primary", m.Primary }
                 });
             }
             return outList;
-        }
-
-        // Where parked windows go: the park frame, else the agent monitor's work area.
-        private static string TryParkArea(out Native.RECT area)
-        {
-            area = new Native.RECT();
-            if (ParkFrame.HasValue)
-            {
-                area = ParkFrame.Value;
-                foreach (var m in AllMonitors())
-                    if (RectsOverlap(m.Bounds, area)) return null;
-                return "the configured park frame is not on any connected monitor";
-            }
-            if (AgentDevice != null)
-            {
-                var m = AgentMonitor();
-                if (m == null) return "agent monitor " + AgentDevice + " is not connected";
-                area = m.Work;
-                return null;
-            }
-            return "no park frame or agent monitor is configured";
         }
 
         private static string ExeNameOf(IntPtr hwnd)
@@ -1438,11 +1927,7 @@ namespace FastWinCua
             foreach (var d in list) if ((string)d["match"] == "exe") exeFirst.Add(d);
             foreach (var d in list) if ((string)d["match"] != "exe") exeFirst.Add(d);
             var res = new Dictionary<string, object> { { "ok", true }, { "windows", exeFirst }, { "count", exeFirst.Count } };
-            if (GetBool(p, "include_monitors", true))
-            {
-                res["monitors"] = MonitorList();
-                res["agent_display"] = AgentDevice;
-            }
+            if (GetBool(p, "include_monitors", true)) res["monitors"] = MonitorList();
             return res;
         }
 
@@ -1640,6 +2125,8 @@ namespace FastWinCua
             long hwndVal = GetLong(p, "hwnd", 0);
             if (hwndVal == 0) return Err("set_frame requires hwnd");
             IntPtr hwnd = new IntPtr(hwndVal);
+            var gone = CheckWindowGone(p);
+            if (gone != null) return gone;
             if (!Native.IsWindow(hwnd)) return Err("Invalid or closed hwnd");
             // A synchronous SetWindowPos on a hung window would block this worker until it is restarted.
             if (Native.IsHungAppWindow(hwnd)) return NotResponding(hwnd, "set_frame");
@@ -1647,36 +2134,14 @@ namespace FastWinCua
             Native.RECT cur;
             if (!Native.GetWindowRect(hwnd, out cur)) return Err("Cannot read window bounds");
             bool anyCoord = HasNum(p, "x") || HasNum(p, "y") || HasNum(p, "width") || HasNum(p, "height");
-            int x, y, w, h;
-            if (GetBool(p, "park", false) || !anyCoord)
-            {
-                // No explicit frame: use the machine's park frame / agent monitor. Never assume a monitor.
-                Native.RECT area;
-                string why = TryParkArea(out area);
-                if (why != null)
-                    return Err("set_frame needs explicit x, y, width and height (" + why + "). Monitors: see win_list `monitors`.");
-                int aw0 = area.Right - area.Left, ah0 = area.Bottom - area.Top;
-                if (GetBool(p, "keep_size", false))
-                {
-                    // Keep the window's own size (dialogs, splash screens): centre it, a third of the way down.
-                    w = Math.Min(aw0, Math.Max(1, cur.Right - cur.Left));
-                    h = Math.Min(ah0, Math.Max(1, cur.Bottom - cur.Top));
-                    x = area.Left + Math.Max(0, (aw0 - w) / 2);
-                    y = area.Top + Math.Max(0, (ah0 - h) / 3);
-                }
-                else
-                {
-                    x = area.Left; y = area.Top; w = aw0; h = ah0;
-                }
-            }
-            else
-            {
-                // Missing fields keep the window's current value.
-                x = GetInt(p, "x", cur.Left);
-                y = GetInt(p, "y", cur.Top);
-                w = GetInt(p, "width", cur.Right - cur.Left);
-                h = GetInt(p, "height", cur.Bottom - cur.Top);
-            }
+            // No configured frame exists: the caller gives the rect (win_open/web_open resolve `monitor` to one).
+            if (!anyCoord)
+                return Err("set_frame needs explicit x, y, width and height (screen px). Monitors and work areas: see win_list `monitors`.");
+            // Missing fields keep the window's current value.
+            int x = GetInt(p, "x", cur.Left);
+            int y = GetInt(p, "y", cur.Top);
+            int w = GetInt(p, "width", cur.Right - cur.Left);
+            int h = GetInt(p, "height", cur.Bottom - cur.Top);
             if (w < 1 || h < 1) return Err("set_frame width and height must be positive");
             bool restoreIfMax = GetBool(p, "restore_if_maximized", true);
             var target = new Native.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h };
@@ -1768,12 +2233,101 @@ namespace FastWinCua
 
         // Give keyboard focus back to the user's previous window after a launched app activated itself.
         // Only called when the current foreground window is one this tool just launched.
+        // Swarm plan step 3: every restore goes through the real-pointer lock (re-entrant inside a burst), waiting at
+        // most `lock_wait_ms` (callers set it below their own timeouts); the foreground is read only after the lock.
         private static Dictionary<string, object> HandleRestoreForeground(Dictionary<string, object> p)
         {
+            return HandleRestoreForeground(p, Pointer, RestoreForegroundLocked);
+        }
+
+        // On a pointer-busy skip, `p` gains since_tick/since_gen/busy_end (the wait's start), which a deferred hand-back
+        // re-sends. `tickOf` is the last-input tick source (fakes in --selftest).
+        private static Dictionary<string, object> HandleRestoreForeground(Dictionary<string, object> p, PointerState ps,
+            Func<IntPtr, Dictionary<string, object>, Dictionary<string, object>> restore, Func<uint?> tickOf = null)
+        {
+            if (tickOf == null) tickOf = Native.LastInputTick;
             IntPtr prev = new IntPtr(GetLong(p, "hwnd", 0));
+            if (prev == IntPtr.Zero || !Native.IsWindow(prev)) return Err("restore_foreground needs a live hwnd");
+            int lockWait = Math.Max(0, Math.Min(10000, GetInt(p, "lock_wait_ms", 1200))); // cap: restore_foreground.lock_wait_ms
+            var grant = ps.Acquire(lockWait, false, false, 0, 0, SendButtonUp, p.ContainsKey("since_tick") ? null : tickOf);
+            if (!grant.Ok)
+            {
+                if (!p.ContainsKey("since_tick"))
+                {
+                    p["since_tick"] = grant.WaitTick;
+                    p["since_gen"] = grant.WaitGen;
+                    p["busy_end"] = grant.BusyEndMs;
+                }
+                var skip = RestoreSkipped("pointer busy");
+                skip["focus_note"] = "restore skipped: pointer busy";
+                if (grant.BusyAgent != null) skip["busy_agent"] = grant.BusyAgent;
+                return skip;
+            }
+            try
+            {
+                var recheck = RecheckRestore(p, ps, tickOf, ref prev);
+                if (recheck != null) return recheck;
+                var r = restore(prev, p);
+                if (prev.ToInt64() != GetLong(p, "hwnd", 0)) r["rebased_to"] = prev.ToInt64();
+                // No input was sent (no Alt) and none arrived since the last burst: keep its record's foreground current,
+                // so the next burst is not refused as user_active.
+                object method;
+                if (!grant.Reentrant && Equals(r.ContainsKey("restored") ? r["restored"] : null, true) &&
+                    !(r.TryGetValue("method", out method) && Equals(method, "alt_unlock_idle")))
+                {
+                    long[] last = ps.Last.Read();
+                    uint? tick = Native.LastInputTick();
+                    long fgNow = Native.GetForegroundWindow().ToInt64();
+                    if (last[PointerState.L_VALID] != 0 && tick.HasValue && (uint)last[PointerState.L_TICK] == tick.Value &&
+                        last[PointerState.L_FG] != fgNow && fgNow != 0)
+                    {
+                        last[PointerState.L_FG] = fgNow;
+                        ps.Last.Write(last);
+                    }
+                }
+                if (grant.WaitedMs > 0) r["pointer_wait_ms"] = grant.WaitedMs;
+                return r;
+            }
+            finally { ps.Release(grant); }
+        }
+
+        // Swarm review fixes, under the lock. A deferred hand-back (since_tick/since_gen) or an adopted baseline
+        // (adopt_gen/adopt_tick/adopt_raw) is cancelled when input arrived since then that was not that burst's own.
+        // If the adopted holder's burst ended user_intervened, the user chose the window that was in front at
+        // adoption: restore to that instead. Two dictionary lookups when neither applies.
+        private static Dictionary<string, object> RecheckRestore(Dictionary<string, object> p, PointerState ps, Func<uint?> tickOf,
+            ref IntPtr prev)
+        {
+            bool deferred = p.ContainsKey("since_tick"), adopted = p.ContainsKey("adopt_gen");
+            if (!deferred && !adopted) return null;
+            long[] last = ps.Last.Read();
+            uint? tick = tickOf();
+            long adoptGen = GetLong(p, "adopt_gen", 0);
+            if ((deferred && PointerState.InputSince(last, tick, GetLong(p, "since_tick", -1), GetLong(p, "since_gen", 0))) ||
+                (adopted && PointerState.InputSince(last, tick, GetLong(p, "adopt_tick", -1), adoptGen)))
+            {
+                var skip = RestoreSkipped("input since the baseline was taken");
+                skip["focus_note"] = "restore cancelled: input since the baseline was taken";
+                return skip;
+            }
+            if (adopted && PointerState.UserChose(ps.Holder.Read(), adoptGen))
+            {
+                IntPtr raw = new IntPtr(GetLong(p, "adopt_raw", 0));
+                if (raw == IntPtr.Zero || !Native.IsWindow(raw))
+                {
+                    var skip = RestoreSkipped("the user chose another window");
+                    skip["focus_note"] = "restore cancelled: the user chose another window";
+                    return skip;
+                }
+                prev = raw;
+            }
+            return null;
+        }
+
+        private static Dictionary<string, object> RestoreForegroundLocked(IntPtr prev, Dictionary<string, object> p)
+        {
             long expected = GetLong(p, "expected", 0);
             int minIdleMs = Math.Max(0, GetInt(p, "min_idle_ms", 0));
-            if (prev == IntPtr.Zero || !Native.IsWindow(prev)) return Err("restore_foreground needs a live hwnd");
             IntPtr now = Native.GetForegroundWindow();
             var blocked = RestoreIfUserActive(minIdleMs);
             if (blocked != null) return blocked;
@@ -1852,12 +2406,75 @@ namespace FastWinCua
             return result;
         }
 
+        // Swarm plan step 2: facts for the JS scope decision, no UIA. For each hwnd: whether it exists, its resolved
+        // (UWP-aware) pid, its root owner (GetAncestor GA_ROOTOWNER: a dialog's owning app window) and that root's
+        // resolved pid; plus which of the given agent labels are live (their mutex exists). Sub-ms.
+        private static Dictionary<string, object> HandleScope(Dictionary<string, object> p)
+        {
+            var windows = new List<object>();
+            object hv;
+            var hwnds = new List<long>();
+            if (p.TryGetValue("hwnds", out hv) && hv is System.Collections.IList)
+                foreach (object o in (System.Collections.IList)hv) { try { hwnds.Add(Convert.ToInt64(o)); } catch { } }
+            foreach (long hwndVal in hwnds)
+            {
+                IntPtr hwnd = new IntPtr(hwndVal);
+                bool exists = hwndVal != 0 && Native.IsWindow(hwnd);
+                IntPtr root = exists ? Native.GetAncestor(hwnd, Native.GA_ROOTOWNER) : IntPtr.Zero;
+                if (root == IntPtr.Zero) root = hwnd;
+                windows.Add(new Dictionary<string, object>
+                {
+                    { "hwnd", hwndVal }, { "exists", exists },
+                    { "pid", exists ? (long)Native.ResolvedWindowPid(hwnd) : 0L },
+                    { "root", root.ToInt64() },
+                    { "root_pid", exists ? (long)Native.ResolvedWindowPid(root) : 0L },
+                });
+            }
+            var live = new List<object>();
+            object lv;
+            if (p.TryGetValue("labels", out lv) && lv is System.Collections.IList)
+                foreach (object o in (System.Collections.IList)lv)
+                    if (o is string && AgentLabelLive((string)o)) live.Add(o);
+            return new Dictionary<string, object> { { "ok", true }, { "self", AgentLabel }, { "windows", windows }, { "live", live } };
+        }
+
+        // Swarm plan step 2: act, set_frame and close_window refuse when the hwnd no longer belongs to the process
+        // the caller checked (`expect_pid`, a resolved pid). Pure, so --selftest can drive it with fake lookups.
+        // Returns null when the window may be used, else why not.
+        private static string WindowGoneReason(IntPtr hwnd, long expectPid, Func<IntPtr, bool> isWindow,
+            Func<IntPtr, uint> resolvedPid, Func<IntPtr, bool> unresolvedUwpFrame, Func<uint, bool> pidAlive)
+        {
+            if (expectPid <= 0) return null;
+            if (!isWindow(hwnd)) return "it was closed";
+            uint now = resolvedPid(hwnd);
+            if (now == (uint)expectPid) return null;
+            // A minimized/suspended UWP app's frame resolves to ApplicationFrameHost until its CoreWindow is back:
+            // that is not a different window, so it passes while the expected app is still running.
+            if (unresolvedUwpFrame(hwnd) && pidAlive((uint)expectPid)) return null;
+            return "it now belongs to pid " + now + ", not " + expectPid;
+        }
+
+        private static Dictionary<string, object> CheckWindowGone(Dictionary<string, object> p)
+        {
+            long expect = GetLong(p, "expect_pid", 0);
+            if (expect <= 0) return null;
+            long hwndVal = GetLong(p, "hwnd", 0);
+            string why = WindowGoneReason(new IntPtr(hwndVal), expect, Native.IsWindow, Native.ResolvedWindowPid,
+                Native.IsUnresolvedUwpFrame, pid => !string.IsNullOrEmpty(Native.GetExePath(pid)));
+            if (why == null) return null;
+            var d = ErrCode("window_gone", "window_gone: window " + hwndVal + " is not the window you opened (" + why + "). Nothing was sent.");
+            d["next"] = "Re-open it with win_open, or find it again with win_list.";
+            return d;
+        }
+
         private static Dictionary<string, object> HandleCloseWindow(Dictionary<string, object> p)
         {
             long hwndVal = GetLong(p, "hwnd", 0);
             if (hwndVal == 0) return Err("close_window requires hwnd");
             IntPtr hwnd = new IntPtr(hwndVal);
             if (!Native.IsWindow(hwnd)) return new Dictionary<string, object> { { "ok", true }, { "already_closed", true } };
+            var gone = CheckWindowGone(p);
+            if (gone != null) return gone;
             if (Native.IsShellWindow(hwnd)) return Err("Refusing to close the desktop/taskbar window (that would open the Shut Down dialog)");
             bool posted = Native.PostMessage(hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
             return new Dictionary<string, object> { { "ok", posted }, { "hwnd", hwndVal } };
@@ -2335,6 +2952,9 @@ namespace FastWinCua
             string action = GetStr(p, "action", "").ToLowerInvariant();
             string token = GetStr(p, "token", "");
             long hwndVal = GetLong(p, "hwnd", 0);
+            // Checked against the caller's hwnd before the token is resolved (a closed window's snapshot is pruned).
+            var gone = CheckWindowGone(p);
+            if (gone != null) return gone;
             AutomationElement el = null;
             if (token.Length > 0)
             {
@@ -2346,10 +2966,56 @@ namespace FastWinCua
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return Err(action + " requires a live hwnd or token");
             if (action == "wait_stable") return WaitStable(hwnd, p); // cap: act.wait_stable
             if (action != "wait_for" && Native.IsHungAppWindow(hwnd)) return NotResponding(hwnd, action);
-            IntPtr fgBeforeAct = Native.GetForegroundWindow();
+            // Swarm plan step 5: the overlay marks a token target from the rect cached at tree read (never an el.Current
+            // read for it); click/drag/scroll/burst steps post their exact points as they go.
+            if (el != null && AgentCursor.Enabled && action != "wait_for")
+            {
+                try { AgentCursor.PostRect(el.Cached.BoundingRectangle); } catch { }
+            }
+            Adoption adopt;
+            IntPtr fgBeforeAct = BaselineForeground(Native.GetForegroundWindow(), out adopt);
             var result = action == "drag_bg" ? DragWithRoute(hwnd, el, token, p) : HandleActTimed(action, hwnd, el, token, p);
-            GuardFocus(result, hwnd, fgBeforeAct);
+            // A burst's cleanup already decided about focus (refactor plan 2026-12-10 step 2): GuardFocus must not undo
+            // a user's own click into the target, and the flags of an ok burst come from the final outcome only.
+            BurstFocus bf = null;
+            object bfo;
+            if (result != null && result.TryGetValue("_burst_focus", out bfo)) { bf = bfo as BurstFocus; result.Remove("_burst_focus"); }
+            // Swarm plan step 3: a burst's baseline is read after the pointer lock, so a user click made while it waited
+            // is never undone; the late check below uses it (bf.FgBefore for bursts that sent input).
+            if (result != null) result.Remove("_published");
+            IntPtr guardBase = fgBeforeAct;
+            object cbo;
+            if (result != null && result.TryGetValue("_burst_baseline", out cbo))
+            {
+                result.Remove("_burst_baseline");
+                if (cbo is IntPtr && (IntPtr)cbo != IntPtr.Zero) { guardBase = (IntPtr)cbo; adopt = null; }
+            }
+            if (bf != null && bf.FgBefore != IntPtr.Zero) { guardBase = bf.FgBefore; adopt = null; }
+            var guard = GuardFocus(result, hwnd, guardBase, bf != null && bf.Policy == "user_intervened", adopt);
+            if (bf != null && IsOkResult(result) && bf.FgBefore != IntPtr.Zero)
+            {
+                bool changed, restored;
+                FinalFocusFlags(bf, guard, out changed, out restored);
+                result["focus_changed"] = changed;
+                result["focus_restored"] = restored;
+                if (!changed) result.Remove("focus_note");
+            }
+            // A WinUI menu (Win11 Notepad's File) closes as soon as focus is handed back, so a lone expand/invoke on
+            // it can never be followed up: point at the one-step menu route.
+            if ((action == "expand" || action == "invoke") && result.ContainsKey("focus_restored") && IsMenuControl(el))
+                result["focus_note"] = "this app's menu closes when focus is handed back; open menu items in one step with {action:'menu', menu_path:['File','Save as']}";
             return result;
+        }
+
+        private static bool IsMenuControl(AutomationElement el)
+        {
+            if (el == null) return false;
+            try
+            {
+                var ct = el.Current.ControlType;
+                return ct == ControlType.MenuItem || ct == ControlType.Menu || ct == ControlType.MenuBar;
+            }
+            catch { return false; }
         }
 
         private static bool IsOkResult(Dictionary<string, object> r)
@@ -2386,6 +3052,7 @@ namespace FastWinCua
                 bg["auto_burst"] = "refused";
                 if (br != null && br.ContainsKey("error")) bg["auto_burst_error"] = br["error"];
                 if (br != null && br.ContainsKey("code")) bg["auto_burst_code"] = br["code"];
+                CarryBurstBaseline(br, bg);
                 return bg;
             }
 
@@ -2413,28 +3080,127 @@ namespace FastWinCua
             if (b != null && b.ContainsKey("error")) r["auto_burst_error"] = b["error"];
             if (b != null && b.ContainsKey("code")) r["auto_burst_code"] = b["code"];
             if (b != null && b.ContainsKey("next")) r["next"] = b["next"];
+            CarryBurstBaseline(b, r);
             return r;
+        }
+
+        private static void CarryBurstBaseline(Dictionary<string, object> from, Dictionary<string, object> to)
+        {
+            object v;
+            if (from != null && to != null && from.TryGetValue("_burst_baseline", out v)) to["_burst_baseline"] = v;
         }
 
         // An app may activate itself when driven through UIA (Win11 Paint's brush-size slider does on set_range).
         // When the foreground moved from the user's window to the target's own process during this step, hand it
         // back with the same guarded restore win_open uses. Costs two GetForegroundWindow calls when nothing moved.
-        private static void GuardFocus(Dictionary<string, object> result, IntPtr hwnd, IntPtr fgBefore)
+        private sealed class GuardOutcome
         {
-            if (result == null || fgBefore == IntPtr.Zero) return;
+            public bool Sampled;    // a foreground sample was taken
+            public IntPtr FinalFg;  // GuardFocus's latest existing foreground observation
+            public bool TargetFg;   // FinalFg was in the target's process when sampled
+            public bool Attempted;  // a restore was called
+            public bool AltTapped;  // that restore used the idle Alt unlock (an input event)
+        }
+
+        private static GuardOutcome GuardFocus(Dictionary<string, object> result, IntPtr hwnd, IntPtr fgBefore, bool noRestore = false,
+            Adoption adopt = null)
+        {
+            var g = new GuardOutcome();
+            if (result == null || fgBefore == IntPtr.Zero) return g;
             IntPtr fgNow = Native.GetForegroundWindow();
-            if (fgNow == fgBefore || fgNow == IntPtr.Zero) return;
+            g.Sampled = true;
+            g.FinalFg = fgNow;
+            if (fgNow == fgBefore || fgNow == IntPtr.Zero) return g;
             uint targetPid = Native.ResolvedWindowPid(hwnd);
-            if (targetPid == 0 || Native.ResolvedWindowPid(fgNow) != targetPid || Native.ResolvedWindowPid(fgBefore) == targetPid) return;
-            var rr = HandleRestoreForeground(new Dictionary<string, object> { { "hwnd", fgBefore.ToInt64() }, { "expected", fgNow.ToInt64() } });
-            bool restored = rr != null && Equals(rr.ContainsKey("restored") ? rr["restored"] : null, true) &&
-                Native.GetForegroundWindow() == fgBefore;
+            if (targetPid == 0 || Native.ResolvedWindowPid(fgNow) != targetPid) return g;
+            g.TargetFg = true;
+            if (Native.ResolvedWindowPid(fgBefore) == targetPid) return g;
+            if (noRestore) return g; // the user clicked into the target during the burst's re-check: leave it
+            g.Attempted = true;
+            var rp = new Dictionary<string, object> { { "hwnd", fgBefore.ToInt64() }, { "expected", fgNow.ToInt64() } };
+            if (adopt != null) { rp["adopt_gen"] = adopt.Gen; rp["adopt_tick"] = adopt.Tick; rp["adopt_raw"] = adopt.Raw.ToInt64(); }
+            var rr = HandleRestoreForeground(rp);
+            bool rrOk = rr != null && Equals(rr.ContainsKey("restored") ? rr["restored"] : null, true);
+            g.AltTapped = rr != null && rr.ContainsKey("method") && Equals(rr["method"], "alt_unlock_idle");
+            if (rrOk) g.FinalFg = Native.GetForegroundWindow(); // the existing conditional read
+            IntPtr want = rr != null && rr.ContainsKey("rebased_to") ? new IntPtr(Convert.ToInt64(rr["rebased_to"])) : fgBefore;
+            bool restored = rrOk && g.FinalFg == want;
             if (restored) { result["focus_restored"] = true; result["focus_stolen_briefly"] = true; }
             else
             {
                 result["focus_changed"] = true;
-                result["focus_note"] = "the app took the foreground during this step and it could not be handed back";
+                result["focus_note"] = rr != null && rr.ContainsKey("focus_note") ? rr["focus_note"] :
+                    "the app took the foreground during this step and it could not be handed back";
+                // Swarm review fix: one deferred hand-back once the pointer is free; the reply does not wait for it.
+                if (rr != null && rp.ContainsKey("since_tick"))
+                {
+                    ScheduleDeferredHandBack(rp, Pointer, RestoreForegroundLocked, null, LogDeferredHandBack);
+                    result["focus_note"] = "restore deferred until pointer free";
+                }
             }
+            return g;
+        }
+
+        // Swarm review fix: a GuardFocus restore skipped as "pointer busy" runs once more on a background thread as soon
+        // as the lock is free, waiting at most until the busy holder's published end + 500 ms (300 ms..5 s). Same
+        // `expected` gate, and RecheckRestore cancels it if input arrived since the first wait began that was not the
+        // busy burst's own. The outcome is logged to stderr (the act already replied).
+        private const int DeferredMarginMs = 500, DeferredMinWaitMs = 300, DeferredMaxWaitMs = 5000;
+
+        private static Thread ScheduleDeferredHandBack(Dictionary<string, object> rp, PointerState ps,
+            Func<IntPtr, Dictionary<string, object>, Dictionary<string, object>> restore, Func<uint?> tickOf,
+            Action<Dictionary<string, object>> done)
+        {
+            var dp = new Dictionary<string, object>(rp);
+            long end = GetLong(rp, "busy_end", 0);
+            long remaining = end > 0 ? end - (long)Native.GetTickCount64() : 0;
+            dp["lock_wait_ms"] = (int)Math.Max(DeferredMinWaitMs, Math.Min(DeferredMaxWaitMs, remaining + DeferredMarginMs));
+            var t = new Thread(() =>
+            {
+                Dictionary<string, object> r;
+                try { r = HandleRestoreForeground(dp, ps, restore, tickOf); }
+                catch (Exception ex) { r = Err(ex.Message); }
+                if (done != null) { try { done(r); } catch { } }
+            }) { IsBackground = true, Name = "deferred-handback" };
+            t.Start();
+            return t;
+        }
+
+        private static void LogDeferredHandBack(Dictionary<string, object> r)
+        {
+            object v;
+            string what = r != null && r.TryGetValue("restored", out v) && Equals(v, true) ? "restored" :
+                "not restored (" + Convert.ToString(r != null && r.TryGetValue("reason", out v) ? v : r != null && r.TryGetValue("error", out v) ? v : "unknown") + ")";
+            try { Console.Error.WriteLine("fastwincua: deferred hand-back " + what); } catch { }
+        }
+
+        // The burst cleanup's focus decision, carried to HandleAct (never serialized: HandleAct removes it).
+        private sealed class BurstFocus
+        {
+            public readonly string Policy;      // left_for_menu | user_intervened | other_window | none
+            public readonly bool Attempted;     // the cleanup actually called a restore
+            public readonly IntPtr FgBefore;    // the burst's own baseline (its fgBefore)
+            public readonly IntPtr Settled;     // the cleanup's settle sample
+            public BurstFocus(string policy, bool attempted, IntPtr fgBefore, IntPtr settled)
+            { Policy = policy; Attempted = attempted; FgBefore = fgBefore; Settled = settled; }
+        }
+
+        // Precedence: right-click menu, then user activity, then another process took focus.
+        private static string BurstFocusPolicy(bool leftForMenu, bool userIntervened, bool otherWindow)
+        {
+            if (leftForMenu) return "left_for_menu";
+            if (userIntervened) return "user_intervened";
+            if (otherWindow) return "other_window";
+            return "none";
+        }
+
+        // Final flags of an ok burst step. GuardFocus's sample counts only when it acted on or saw the target
+        // (else a user switching to an unrelated window during effect verification would read as focus taken).
+        private static void FinalFocusFlags(BurstFocus bf, GuardOutcome g, out bool changed, out bool restored)
+        {
+            IntPtr final = g.Sampled && (g.Attempted || g.TargetFg) ? g.FinalFg : bf.Settled;
+            restored = (bf.Attempted || g.Attempted) && final == bf.FgBefore;
+            changed = final != bf.FgBefore && bf.Policy != "user_intervened";
         }
 
         private static Dictionary<string, object> HandleActTimed(string action, IntPtr hwnd, AutomationElement el, string token, Dictionary<string, object> p)
@@ -2448,12 +3214,20 @@ namespace FastWinCua
             double probeExact = probeSw.Elapsed.TotalMilliseconds;
             long probeMs = probeSw.ElapsedMilliseconds;
             var actSw = Stopwatch.StartNew();
-            var result = HandleActCore(action, hwnd, el, token, p);
+            // A burst that waited for the pointer re-takes this probe under the lock (swarm plan step 3).
+            var ctx = new ActCtx { Hwnd = hwnd, Verify = verify, Probe = before };
+            var outerCtx = _actCtx;
+            _actCtx = ctx;
+            Dictionary<string, object> result;
+            try { result = HandleActCore(action, hwnd, el, token, p); }
+            finally { _actCtx = outerCtx; }
+            before = ctx.Probe;
             double actMs = actSw.Elapsed.TotalMilliseconds;
             double effectExact = 0;
             if (verify && result != null && Equals(result.ContainsKey("ok") ? result["ok"] : null, true))
             {
                 if (result.ContainsKey("pending")) result["effect"] = "unknown";
+                else if (ctx.ProbeMissed) { result["effect"] = "unknown"; result["effect_evidence"] = "probe_refresh_timeout"; }
                 else
                 {
                     var effSw = Stopwatch.StartNew();
@@ -2479,10 +3253,39 @@ namespace FastWinCua
                 case "drag_bg": return DragBg(hwnd, p);
             } // caps-end
 
+            Dictionary<string, object> r;
             if (el != null || action == "scroll_bg")
-                return RunUia(action, token, sw => HandleLiveAction(action, hwnd, el, token, p, sw));
-            return HandleLiveAction(action, hwnd, el, token, p, Stopwatch.StartNew());
+            {
+                r = RunUia(action, token, sw => HandleLiveAction(action, hwnd, el, token, p, sw));
+                // Swarm plan step 3: the UIA thread only reads a burst's point; if that read timed out, nothing is sent
+                // (the late burst request is dropped with the UIA thread's result).
+                if (r != null && r.ContainsKey("pending") && GetBool(p, "burst", false) &&
+                    (action == "click_bg" || action == "double_click_bg" || action == "right_click_bg"))
+                    return ErrCode("uia_timeout", action + " burst refused: reading the target point timed out after " +
+                        ActionTimeoutMs + "ms. Nothing was sent; re-read the tree before retrying.");
+            }
+            else r = HandleLiveAction(action, hwnd, el, token, p, Stopwatch.StartNew());
+            // Bursts run here, on the command thread, outside RunUia: the pointer lock is taken and released on one
+            // thread and a RunUia timeout can never leave a burst waiting or running.
+            object job;
+            if (r != null && r.TryGetValue("_burst_req", out job))
+            {
+                var bj = (BurstJob)job;
+                var res = RunBurst(RealBurstEnv(), bj);
+                if (bj.Token.Length > 0 && IsOkResult(res)) res["token"] = bj.Token;
+                return res;
+            }
+            return r;
         }
+
+        // Per-act state a burst may refresh under the lock (command thread only).
+        private sealed class ActCtx
+        {
+            public IntPtr Hwnd;
+            public bool Verify, ProbeMissed;
+            public EffectProbe Probe;
+        }
+        [ThreadStatic] private static ActCtx _actCtx;
 
         // ---- Effect evidence ----
 
@@ -2508,6 +3311,21 @@ namespace FastWinCua
             probe.Uia = UiaSignature(hwnd, 400);
             probe.Windows = WindowsSignature(hwnd);
             probe.Pix = WaitCapture(pixTask, 700);
+            return probe;
+        }
+
+        // The effect probe re-taken under the pointer lock after a wait, capped (swarm plan step 3). Null = missed the
+        // cap or lost a component the first probe had: the step's effect is then "unknown".
+        private static EffectProbe TakeProbeCapped(IntPtr hwnd, EffectProbe first, int capMs)
+        {
+            var sw = Stopwatch.StartNew();
+            var pixTask = first != null && first.Pix == null ? null : Task.Run(() => CapturePixels(hwnd));
+            var probe = new EffectProbe();
+            probe.Uia = first != null && first.Uia == null ? null : UiaSignature(hwnd, Math.Max(20, capMs - 30), capMs);
+            probe.Windows = WindowsSignature(hwnd);
+            probe.Pix = pixTask == null ? null : WaitCapture(pixTask, Math.Max(0, capMs - (int)sw.ElapsedMilliseconds));
+            if (sw.ElapsedMilliseconds > capMs + 10) return null;
+            if (first != null && ((first.Uia != null && probe.Uia == null) || (first.Pix != null && probe.Pix == null))) return null;
             return probe;
         }
 
@@ -2712,9 +3530,541 @@ namespace FastWinCua
             var resized = new PixelFrame { Gray = new byte[cols * (rows + 1)], Cols = cols, Rows = rows + 1, Cell = cell };
             add("resize counts", true, IsRealChange(before, null, resized, null));
 
+            // Burst focus (refactor plan 2026-12-10 step 2): decision precedence and the final flags.
+            add("policy: right-click wins", true, BurstFocusPolicy(true, true, true) == "left_for_menu");
+            add("policy: user activity after a first attempt", true, BurstFocusPolicy(false, true, false) == "user_intervened");
+            add("policy: other process", true, BurstFocusPolicy(false, false, true) == "other_window");
+            add("policy: none", true, BurstFocusPolicy(false, false, false) == "none");
+            IntPtr U = new IntPtr(100), T = new IntPtr(200), O = new IntPtr(300);
+            Func<BurstFocus, GuardOutcome, string> flags = (b, g) =>
+            {
+                bool ch, rs;
+                FinalFocusFlags(b, g, out ch, out rs);
+                return (ch ? "C" : "-") + (rs ? "R" : "-");
+            };
+            add("flags: burst handed back, late restore failed", true,
+                flags(new BurstFocus("none", true, U, U), new GuardOutcome { Sampled = true, FinalFg = T, TargetFg = true, Attempted = true }) == "C-");
+            add("flags: burst handed back, no late activation", true,
+                flags(new BurstFocus("none", true, U, U), new GuardOutcome { Sampled = true, FinalFg = U }) == "-R");
+            add("flags: GuardFocus restore succeeded", true,
+                flags(new BurstFocus("none", false, U, U), new GuardOutcome { Sampled = true, FinalFg = U, TargetFg = true, Attempted = true }) == "-R");
+            add("flags: nothing attempted, user's window in front", true,
+                flags(new BurstFocus("none", false, U, U), new GuardOutcome { Sampled = true, FinalFg = U }) == "--");
+            add("flags: user intervened", true,
+                flags(new BurstFocus("user_intervened", true, U, T), new GuardOutcome { Sampled = true, FinalFg = T, TargetFg = true }) == "--");
+            add("flags: user switched window before the burst (burst baseline)", true,
+                flags(new BurstFocus("none", false, O, O), new GuardOutcome { Sampled = true, FinalFg = O }) == "--");
+            add("flags: user switched to an unrelated window during verification", true,
+                flags(new BurstFocus("none", true, U, U), new GuardOutcome { Sampled = true, FinalFg = O }) == "-R");
+            add("flags: GuardFocus never sampled, settle sample used", true,
+                flags(new BurstFocus("left_for_menu", false, U, T), new GuardOutcome()) == "C-");
+
+            // Scope (swarm plan step 2): window_gone on a resolved-pid mismatch; a UWP-hosted hwnd passes.
+            // Frame T is hosted by ApplicationFrameHost (raw pid 10); its CoreWindow belongs to the app (pid 20).
+            Func<IntPtr, bool> alive = h => true;
+            Func<IntPtr, bool> notUwp = h => false;
+            Func<uint, bool> running = pid => true;
+            Func<IntPtr, uint> uwpResolved = h => Native.ResolvePid(10, 20);
+            add("window_gone: resolved pid changed", true,
+                WindowGoneReason(T, 77, alive, h => 999, notUwp, running) != null);
+            add("window_gone: window closed", true,
+                WindowGoneReason(T, 77, h => false, h => 77, notUwp, running) != null);
+            add("window_gone: same resolved pid passes", true,
+                WindowGoneReason(T, 77, alive, h => 77, notUwp, running) == null);
+            add("window_gone: no expect_pid, no check", true,
+                WindowGoneReason(T, 0, h => false, h => 0, notUwp, running) == null);
+            add("UWP-hosted hwnd passes with the app pid", true,
+                WindowGoneReason(T, 20, alive, uwpResolved, notUwp, running) == null);
+            add("UWP-hosted hwnd: ApplicationFrameHost pid is not the app", true,
+                WindowGoneReason(T, 10, alive, uwpResolved, notUwp, running) != null);
+            add("UWP frame minimized (unresolved) passes while the app runs", true,
+                WindowGoneReason(T, 20, alive, h => Native.ResolvePid(10, 0), h => true, running) == null);
+            add("UWP frame unresolved and the app is gone", true,
+                WindowGoneReason(T, 20, alive, h => Native.ResolvePid(10, 0), h => true, pid => false) != null);
+
+            PointerSelfTest(add);
+            double lockUs = PointerOverheadUs();
+            cases.Add(new Dictionary<string, object>
+            {
+                { "name", "pointer: uncontended lock path costs < 100 us (warm)" }, { "expect", true }, { "got", lockUs < 100 },
+                { "pass", lockUs < 100 }, { "us", Math.Round(lockUs, 2) }
+            });
+
+            OverlaySelfTest(add);
+
+            // DWM frame bounds are physical; a system-aware worker sees a 100% monitor scaled by 1.25 (live-swarm).
+            Func<int, int, int, int, Native.RECT> rc = (l, t, r, b) => new Native.RECT { Left = l, Top = t, Right = r, Bottom = b };
+            var mapped = Native.MapPhysicalRect(rc(-1053, 600, -227, 1193), rc(-1060, 600, -220, 1200), rc(-1280, 750, -230, 1500));
+            add("visible rect: physical DWM bounds mapped into the worker's scaled space", true,
+                mapped.Left == -1271 && mapped.Top == 750 && mapped.Right == -239 && mapped.Bottom == 1491);
+            var same = Native.MapPhysicalRect(rc(7, 0, 93, 93), rc(0, 0, 100, 100), rc(0, 0, 100, 100));
+            add("visible rect: unchanged when the window rect is not scaled", true, same.Left == 7 && same.Right == 93 && same.Bottom == 93);
+            using (var printed = new Bitmap(100, 80, PixelFormat.Format32bppRgb))
+            {
+                using (var g = Graphics.FromImage(printed)) g.FillRectangle(Brushes.White, 0, 0, 80, 64);
+                add("screenshot: PrintWindow drew only the physical 80x64 part of a 100x80 frame", true, UntouchedBeyond(printed, 80, 64));
+                printed.SetPixel(90, 10, Color.Red);
+                add("screenshot: content beyond the physical size means it drew the whole frame", false, UntouchedBeyond(printed, 80, 64));
+            }
+
             bool ok = cases.TrueForAll(c => (bool)c["pass"]);
             Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ok", ok }, { "cases", cases } }));
             return ok ? 0 : 1;
+        }
+
+        // ---- Swarm plan step 5 selftest: the stdin reader routes overlay points past a slow command; overlay window ----
+        private static void OverlaySelfTest(Action<string, bool, bool> add)
+        {
+            string input = "{\"id\":1,\"cmd\":\"slow\"}\n" +
+                "{\"cmd\":\"overlay_point\",\"params\":{\"x\":-500,\"y\":321.4}}\n" +
+                "{\"id\":2,\"cmd\":\"type\",\"params\":{\"text\":\"overlay_point\"}}\n" +
+                "{\"cmd\":\"overlay_point\",\"params\":{\"x\":\"bad\"}}\n" +
+                "{\"id\":3,\"cmd\":\"fast\"}\n";
+            var queue = new BlockingCollection<string>();
+            var sw = Stopwatch.StartNew();
+            var order = new List<string>();
+            long slowDoneMs = -1;
+            var consumer = new Thread(() =>
+            {
+                foreach (string l in queue.GetConsumingEnumerable())
+                {
+                    order.Add(GetStr(Json.Deserialize<Dictionary<string, object>>(l), "cmd", ""));
+                    if (order.Count == 1) { Thread.Sleep(300); slowDoneMs = sw.ElapsedMilliseconds; }
+                }
+            });
+            consumer.Start();
+            var points = new List<string>();
+            long pointMs = -1;
+            Func<string, bool> overlay = l =>
+            {
+                bool has;
+                int x, y;
+                if (!ParseOverlayPoint(l, out has, out x, out y)) return false;
+                if (has) { lock (points) points.Add(x + "," + y); if (pointMs < 0) pointMs = sw.ElapsedMilliseconds; }
+                return true;
+            };
+            ReadCommands(new StringReader(input), overlay, queue);
+            bool drained = consumer.Join(3000);
+            add("overlay: reader posts the point while a slow command runs", true, pointMs >= 0 && pointMs < 150 && slowDoneMs >= 250);
+            add("overlay: commands keep their order; overlay lines are not queued", true,
+                drained && string.Join(",", order) == "slow,type,fast");
+            add("overlay: point parsed, malformed overlay line dropped", true, string.Join(";", points) == "-500,321");
+
+            // The real window: untitled, our class, click-through, never shown before a point, and the burst gate's
+            // overlay test matches it by class.
+            AgentCursor.ConfigureFor("A1", true);
+            AgentCursor.EnsureStarted();
+            IntPtr h = AgentCursor.WaitWindow(3000);
+            var cls = new StringBuilder(64);
+            if (h != IntPtr.Zero) Native.GetClassName(h, cls, cls.Capacity);
+            add("overlay: window created with class " + AgentCursor.ClassName + (AgentCursor.OffReason != null ? " (" + AgentCursor.OffReason + ")" : ""),
+                true, h != IntPtr.Zero && cls.ToString() == AgentCursor.ClassName);
+            add("overlay: untitled and hidden until a point arrives", true,
+                h != IntPtr.Zero && Native.GetWindowTextLength(h) == 0 && !Native.IsWindowVisible(h));
+            add("overlay: IsKnownTransparentOverlay matches the class", true, h != IntPtr.Zero && IsKnownTransparentOverlay(h));
+            add("overlay: a desktop window is not an overlay", false, IsKnownTransparentOverlay(Native.GetDesktopWindow()));
+            AgentCursor.Shutdown();
+            AgentCursor.ConfigureFor(null, false);
+            add("overlay: a worker without a label draws nothing", false, AgentCursor.Enabled);
+        }
+
+        // ---- Swarm plan step 3 selftest: pointer lock, LastBurst and baseline rules on private names and a fake desk ----
+
+        private sealed class FakeDesk
+        {
+            public IntPtr Fg, Target, FgAfterCore;
+            public uint? Tick = 1000;
+            public uint OurTick = 2000;     // the tick our fake SendInput leaves
+            public uint IdleMs = 5000;
+            public Native.POINT Cursor = new Native.POINT { X = 50, Y = 60 };
+            public string Gone, Policy = "none";
+            public Native.RECT? Rect = new Native.RECT { Left = 0, Top = 0, Right = 800, Bottom = 600 };
+            public bool RefreshOk = true, GuardRestores = true, InputDuringHandback;
+            public int ProbeRefreshes, CoreRuns;
+            public IntPtr GateBaseline;
+            public readonly List<uint> ButtonUps = new List<uint>();
+            public readonly Dictionary<IntPtr, IntPtr> Roots = new Dictionary<IntPtr, IntPtr>();
+        }
+
+        private static BurstEnv FakeBurstEnv(PointerState ps, FakeDesk d)
+        {
+            Func<IntPtr, IntPtr> rootOf = h => d.Roots.ContainsKey(h) ? d.Roots[h] : h;
+            return new BurstEnv
+            {
+                Ptr = ps,
+                Fg = () => d.Fg,
+                Baseline = (fg, self) => PointerState.BaselineFor(fg, rootOf(fg), ps.Holder.Read(), ps.Last.Read(), d.Tick,
+                    (long)Native.GetTickCount64(), self),
+                RootOf = rootOf,
+                Tick = () => d.Tick,
+                AnyHeld = () => false,
+                WindowGone = job => d.Gone,
+                WindowRect = h => d.Rect,
+                RefreshPoint = (job, cap) => d.RefreshOk,
+                RefreshProbe = cap => d.ProbeRefreshes++,
+                Gate = (job, baseline, snap) =>
+                {
+                    d.GateBaseline = baseline;
+                    if (d.IdleMs < 200 && !PointerState.OnlyOurLastBurst(snap, d.Tick, true, d.Cursor, baseline))
+                        return ErrCode("user_active", "fake: user input active");
+                    return null;
+                },
+                Core = (job, bl, begin, button, settle) =>
+                {
+                    d.CoreRuns++;
+                    begin();
+                    button(job.Up);
+                    button(0);
+                    d.Tick = d.OurTick;
+                    d.IdleMs = 30;
+                    if (d.FgAfterCore != IntPtr.Zero) d.Fg = d.FgAfterCore;
+                    settle.Tick = d.Tick;
+                    settle.CursorOk = true;
+                    settle.Cur = d.Cursor;
+                    settle.Fg = d.Fg;
+                    var r = new Dictionary<string, object> { { "ok", true } };
+                    r["_burst_focus"] = new BurstFocus(d.Policy, false, bl, d.Fg);
+                    return r;
+                },
+                Guard = (res, h, bl, noRestore) =>
+                {
+                    var g = new GuardOutcome { Sampled = true, FinalFg = d.Fg };
+                    if (d.Fg != bl && d.Fg == d.Target && !noRestore && d.GuardRestores && d.Policy == "none")
+                    {
+                        g.Attempted = true;
+                        g.TargetFg = true;
+                        d.Fg = bl;
+                        g.FinalFg = bl;
+                    }
+                    if (d.InputDuringHandback) d.Tick = d.Tick + 1;
+                    return g;
+                },
+                ButtonUp = f => d.ButtonUps.Add(f),
+                Sleep = ms => { }
+            };
+        }
+
+        private static BurstJob FakeJob(IntPtr target, int waitMs = 4000)
+        {
+            return new BurstJob
+            {
+                Hwnd = target, Action = "click_bg", Pts = new List<Native.POINT> { new Native.POINT { X = 10, Y = 10 } },
+                Steps = 1, Clicks = 1, Down = Native.MOUSEEVENTF_LEFTDOWN, Up = Native.MOUSEEVENTF_LEFTUP, PointerWaitMs = waitMs,
+                EstimateMs = 100, HaveRect = true, Rect = new Native.RECT { Left = 0, Top = 0, Right = 800, Bottom = 600 }
+            };
+        }
+
+        private static int _selfTestSeq;
+        private static string SelfTestPrefix()
+        {
+            return @"Local\FastWinCUA.SelfTest" + Process.GetCurrentProcess().Id + "." + (++_selfTestSeq) + ".";
+        }
+
+        // Another "agent" holding the pointer on its own thread for holdMs (expected end endMs). abandon: exit holding it.
+        private static Thread HoldPointer(string prefix, int holdMs, long endMs, uint buttonUp, bool abandon, ManualResetEvent held)
+        {
+            var t = new Thread(() =>
+            {
+                var other = new PointerState(prefix);
+                var g = other.Acquire(0, true, false, 7, endMs, null);
+                if (buttonUp != 0) other.SetButton(buttonUp);
+                held.Set();
+                Thread.Sleep(holdMs);
+                if (!abandon) other.Release(g);
+            });
+            t.IsBackground = true;
+            t.Start();
+            held.WaitOne(2000);
+            return t;
+        }
+
+        private static string Code(Dictionary<string, object> r)
+        {
+            object c;
+            return r != null && r.TryGetValue("code", out c) ? Convert.ToString(c) : IsOkResult(r) ? "ok" : "error";
+        }
+
+        // Average extra work an uncontended burst does for the pointer lock, warm: two baseline reads (HandleAct and
+        // post-lock), acquire, final pid/rect check, LastBurst snapshot, holder writes, publish, release.
+        private static double PointerOverheadUs()
+        {
+            var ps = new PointerState(SelfTestPrefix());
+            IntPtr live = Native.GetDesktopWindow();
+            long pid = Native.ResolvedWindowPid(live);
+            Action once = () =>
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                PointerState.BaselineFor(fg, RootOwner(fg), ps.Holder.Read(), ps.Last.Read(), Native.LastInputTick(), (long)Native.GetTickCount64(), false);
+                var g = ps.Acquire(4000, true, true, 1, 900, null);
+                WindowGoneReason(live, pid, Native.IsWindow, Native.ResolvedWindowPid, Native.IsUnresolvedUwpFrame, p => true);
+                Native.RECT r;
+                Native.GetWindowRect(live, out r);
+                fg = Native.GetForegroundWindow();
+                PointerState.BaselineFor(fg, RootOwner(fg), ps.Holder.Read(), ps.Last.Read(), Native.LastInputTick(), (long)Native.GetTickCount64(), true);
+                ps.Last.Read();
+                ps.BeginInput(RootOwner(live), fg);
+                ps.SetButton(Native.MOUSEEVENTF_LEFTUP);
+                ps.SetButton(0);
+                ps.PublishLast(1, new Native.POINT(), fg);
+                ps.Release(g);
+            };
+            for (int i = 0; i < 50; i++) once(); // warm (JIT)
+            const int n = 500;
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < n; i++) once();
+            return sw.Elapsed.TotalMilliseconds * 1000.0 / n;
+        }
+
+        private static void PointerSelfTest(Action<string, bool, bool> add)
+        {
+            IntPtr U = new IntPtr(0x1100), T = new IntPtr(0x2200), T2 = new IntPtr(0x2300), M = new IntPtr(0x2400), V = new IntPtr(0x3300);
+            add("pointer: a worker started without --agent claims no label", true, AgentLabel == null);
+
+            // LastBurst: consecutive bursts discount only their own input.
+            {
+                var ps = new PointerState(SelfTestPrefix());
+                var d = new FakeDesk { Fg = U, Target = T, FgAfterCore = T };
+                var env = FakeBurstEnv(ps, d);
+                var r1 = RunBurst(env, FakeJob(T));
+                add("lastburst: first burst ok and published", true, Code(r1) == "ok" && Equals(r1["_published"], true));
+                var r2 = RunBurst(env, FakeJob(T));
+                add("lastburst: second burst with matching tick/cursor/fg is not user_active", true, Code(r2) == "ok");
+                d.Tick = d.OurTick + 1; d.IdleMs = 10; // the user typed
+                var r3 = RunBurst(env, FakeJob(T));
+                add("lastburst: a newer tick is refused user_active", true, Code(r3) == "user_active");
+            }
+            {
+                var ps = new PointerState(SelfTestPrefix());
+                var d = new FakeDesk { Fg = U, Target = T, FgAfterCore = T, InputDuringHandback = true };
+                var r = RunBurst(FakeBurstEnv(ps, d), FakeJob(T));
+                add("lastburst: nothing published when input arrived during hand-back", true,
+                    Code(r) == "ok" && Equals(r["_published"], false) && ps.Last.Read()[PointerState.L_VALID] == 0);
+            }
+
+            // Rebuilt BurstFocus: the locked GuardFocus's hand-back counts.
+            {
+                var ps = new PointerState(SelfTestPrefix());
+                var d = new FakeDesk { Fg = U, Target = T, FgAfterCore = T };
+                var r = RunBurst(FakeBurstEnv(ps, d), FakeJob(T));
+                var bf = r["_burst_focus"] as BurstFocus;
+                bool ch = true, rs = false;
+                if (bf != null) FinalFocusFlags(bf, new GuardOutcome { Sampled = true, FinalFg = U }, out ch, out rs);
+                add("rebuilt BurstFocus gives focus_restored after a locked hand-back", true, bf != null && rs && !ch);
+            }
+
+            // pointer_busy past the budget, then a burst right after release.
+            {
+                string pre = SelfTestPrefix();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 400, 60000, 0, false, held);
+                var d = new FakeDesk { Fg = U, Target = T };
+                var sw = Stopwatch.StartNew();
+                var r = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T, 300));
+                add("pointer_busy at once when the holder's end is past the budget", true,
+                    Code(r) == "pointer_busy" && Equals(r["busy_agent"], "A7") && sw.ElapsedMilliseconds < 200 && d.CoreRuns == 0);
+                t.Join();
+                var r2 = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T, 300));
+                add("pointer: a burst succeeds right after release", true, Code(r2) == "ok" && !r2.ContainsKey("pointer_wait_ms"));
+            }
+            {
+                string pre = SelfTestPrefix();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 120, 100, 0, false, held);
+                var d = new FakeDesk { Fg = U, Target = T };
+                var r = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T, 2000));
+                t.Join();
+                add("pointer: waits within the budget, then refreshes the probe and sends", true,
+                    Code(r) == "ok" && r.ContainsKey("pointer_wait_ms") && d.ProbeRefreshes == 1);
+            }
+
+            // Abandoned lock with button_down: one button-up first.
+            {
+                string pre = SelfTestPrefix();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 0, 100, Native.MOUSEEVENTF_LEFTUP, true, held);
+                t.Join();
+                var d = new FakeDesk { Fg = U, Target = T };
+                var r = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T));
+                add("abandoned lock with button_down sends one button-up", true,
+                    Code(r) == "ok" && d.ButtonUps.Count == 1 && d.ButtonUps[0] == Native.MOUSEEVENTF_LEFTUP && Equals(r["pointer_abandoned"], true));
+            }
+
+            // window_gone and moved after the wait; the refusal carries the post-lock baseline.
+            {
+                string pre = SelfTestPrefix();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 80, 100, 0, false, held);
+                var d = new FakeDesk { Fg = V, Target = T, Gone = "it now belongs to pid 9" }; // the user clicked V while we waited
+                var r = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T));
+                t.Join();
+                add("window_gone after the lock wait, nothing sent", true, Code(r) == "window_gone" && d.CoreRuns == 0);
+                add("a refusal after a wait carries the post-lock baseline", true,
+                    r.ContainsKey("_burst_baseline") && (IntPtr)r["_burst_baseline"] == V);
+            }
+            {
+                string pre = SelfTestPrefix();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 80, 100, 0, false, held);
+                var d = new FakeDesk { Fg = U, Target = T, Rect = new Native.RECT { Left = 40, Top = 0, Right = 840, Bottom = 600 } };
+                var r = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T));
+                t.Join();
+                add("moved when the rect changed during the wait", true, Code(r) == "moved" && d.CoreRuns == 0);
+            }
+
+            // Restores go through the lock.
+            {
+                string pre = SelfTestPrefix();
+                IntPtr live = Native.GetDesktopWindow();
+                var held = new ManualResetEvent(false);
+                var t = HoldPointer(pre, 120, 100, 0, false, held);
+                var rr = HandleRestoreForeground(new Dictionary<string, object> { { "hwnd", live.ToInt64() }, { "expected", 0x7ffff0L } },
+                    new PointerState(pre), RestoreForegroundLocked);
+                t.Join();
+                add("restore waits for the pointer, then skips when the foreground is no longer `expected`", true,
+                    rr.ContainsKey("pointer_wait_ms") && Equals(rr["restored"], false) &&
+                    Convert.ToString(rr.ContainsKey("reason") ? rr["reason"] : "").Contains("no longer"));
+                held = new ManualResetEvent(false);
+                t = HoldPointer(pre, 600, 100, 0, false, held);
+                var rb = HandleRestoreForeground(new Dictionary<string, object> { { "hwnd", live.ToInt64() }, { "expected", 0x7ffff0L }, { "lock_wait_ms", 50 } },
+                    new PointerState(pre), RestoreForegroundLocked);
+                t.Join();
+                add("restore skips with a note when lock_wait_ms runs out", true,
+                    Equals(rb["restored"], false) && Equals(rb.ContainsKey("focus_note") ? rb["focus_note"] : null, "restore skipped: pointer busy"));
+            }
+
+            // BaselineForeground ordering.
+            {
+                string pre = SelfTestPrefix();
+                var a = new PointerState(pre);
+                var b = new PointerState(pre);
+                long now = (long)Native.GetTickCount64();
+                Func<IntPtr, IntPtr, uint?, IntPtr> baseOf = (fg, root, tick) =>
+                    PointerState.BaselineFor(fg, root, b.Holder.Read(), b.Last.Read(), tick, (long)Native.GetTickCount64(), false);
+                // A's burst target holds focus mid-burst: B's baseline is A's baseline, never A's window.
+                var ga = a.Acquire(0, true, false, 1, 5000, null);
+                a.BeginInput(T, U);
+                add("baseline: A's target in front mid-burst reads as A's baseline", true, baseOf(T, T, 1000) == U);
+                add("baseline: a same-process window that is not A's target root is not adopted", true, baseOf(T2, T2, 1000) == T2);
+                add("baseline: a dialog owned by A's target (same root) is adopted", true, baseOf(M, T, 1000) == U);
+                a.PublishLast(2000, new Native.POINT { X = 1, Y = 1 }, U);
+                a.Release(ga);
+                add("baseline: after release, A's late-activating target is adopted while no input happened", true, baseOf(T, T, 2000) == U);
+                add("baseline: after release, user input into A's target means no adoption", true, baseOf(T, T, 2001) == T);
+                add("baseline: the holder never adopts from itself (selfHolder)", true,
+                    PointerState.BaselineFor(T, T, b.Holder.Read(), b.Last.Read(), 1000, now, true) == T);
+            }
+            {
+                // A right-click burst (left_for_menu) is not adopted and publishes no record.
+                string pre = SelfTestPrefix();
+                var a = new PointerState(pre);
+                var d = new FakeDesk { Fg = U, Target = T, FgAfterCore = M, Policy = "left_for_menu" };
+                d.Roots[M] = T;
+                var r = RunBurst(FakeBurstEnv(a, d), FakeJob(T));
+                var h = a.Holder.Read();
+                var b = new PointerState(pre);
+                IntPtr bb = PointerState.BaselineFor(M, T, b.Holder.Read(), b.Last.Read(), d.Tick, (long)Native.GetTickCount64(), false);
+                add("baseline: a right-click burst publishes no record and is not adopted", true,
+                    Code(r) == "ok" && Equals(r["_published"], false) && a.Last.Read()[PointerState.L_VALID] == 0 &&
+                    h[PointerState.H_PREV_ADOPT] == 0 && bb == M);
+            }
+            {
+                // A's target activates late after A published; B's next burst adopts A's baseline and is not user_active.
+                string pre = SelfTestPrefix();
+                var d = new FakeDesk { Fg = U, Target = T };
+                var ra = RunBurst(FakeBurstEnv(new PointerState(pre), d), FakeJob(T));
+                d.Fg = T; // late self-activation, no input since
+                var db = d; // same desk, B's own worker
+                var rb = RunBurst(FakeBurstEnv(new PointerState(pre), db), FakeJob(V));
+                add("baseline: a burst after an adopted baseline is not user_active", true,
+                    Code(ra) == "ok" && Code(rb) == "ok" && db.GateBaseline == U);
+            }
+
+            // Swarm review fix 1: a restore skipped as pointer busy is handed back once, as soon as the lock is free,
+            // without blocking the caller; input since the wait began (not the busy burst's own) cancels it.
+            {
+                string pre = SelfTestPrefix();
+                IntPtr live = Native.GetDesktopWindow();
+                uint tickNow = 1000;
+                Func<uint?> tick = () => tickNow;
+                int calls = 0;
+                Func<IntPtr, Dictionary<string, object>, Dictionary<string, object>> fake = (prev, p) =>
+                {
+                    calls++;
+                    return new Dictionary<string, object> { { "ok", true }, { "restored", true } };
+                };
+                var ps = new PointerState(pre);
+                Dictionary<string, object> late = null;
+                Func<int, Dictionary<string, object>> run = holdMs =>
+                {
+                    var held = new ManualResetEvent(false);
+                    var t = HoldPointer(pre, holdMs, holdMs - 50, 0, false, held);
+                    var rp = new Dictionary<string, object> { { "hwnd", live.ToInt64() }, { "expected", 0x7ffff0L }, { "lock_wait_ms", 30 } };
+                    var skip = HandleRestoreForeground(rp, ps, fake, tick);
+                    late = null;
+                    var sw = Stopwatch.StartNew();
+                    var dt = ScheduleDeferredHandBack(rp, ps, fake, tick, r => late = r);
+                    skip["_schedule_ms"] = sw.ElapsedMilliseconds;
+                    return new Dictionary<string, object> { { "skip", skip }, { "dt", dt }, { "t", t } };
+                };
+                Action<Dictionary<string, object>> join = x => { ((Thread)x["dt"]).Join(6000); ((Thread)x["t"]).Join(); };
+                var x1 = run(300);
+                join(x1);
+                var s1 = (Dictionary<string, object>)x1["skip"];
+                add("deferred hand-back: a busy skip is restored once the lock is free, without blocking", true,
+                    Equals(s1["restored"], false) && Convert.ToInt64(s1["_schedule_ms"]) < 50 &&
+                    late != null && Equals(late["restored"], true) && calls == 1);
+                calls = 0;
+                tickNow = 1000;
+                var x2 = run(200);
+                tickNow = 1001; // the user typed while the other agent held the pointer (no burst record matches)
+                join(x2);
+                add("deferred hand-back: cancelled when the user gave input since the wait began", true,
+                    late != null && Equals(late["restored"], false) && calls == 0);
+            }
+
+            // Swarm review fix 2: B adopts A's baseline mid-burst just after the user clicked into A's target; A ends
+            // user_intervened, so B's restore goes to the window the user chose, never to A's baseline.
+            {
+                string pre = SelfTestPrefix();
+                IntPtr Ul = Native.GetDesktopWindow(), Tl = Native.GetWindow(Ul, 5 /* GW_CHILD */);
+                var a = new PointerState(pre);
+                var b = new PointerState(pre);
+                IntPtr restoredTo = IntPtr.Zero;
+                Func<IntPtr, Dictionary<string, object>, Dictionary<string, object>> fake = (prev, p) =>
+                {
+                    restoredTo = prev;
+                    return new Dictionary<string, object> { { "ok", true }, { "restored", true } };
+                };
+                Func<long, uint, Dictionary<string, object>> restoreAt = (gen, tickNow) =>
+                {
+                    restoredTo = IntPtr.Zero;
+                    var rp = new Dictionary<string, object> { { "hwnd", Ul.ToInt64() }, { "expected", 0x7ffff0L },
+                        { "adopt_gen", gen }, { "adopt_tick", 1000L }, { "adopt_raw", Tl.ToInt64() } };
+                    return HandleRestoreForeground(rp, b, fake, () => tickNow);
+                };
+                long g1;
+                var ga = a.Acquire(0, true, false, 1, 5000, null);
+                a.BeginInput(Tl, Ul);
+                IntPtr bb = PointerState.BaselineFor(Tl, Tl, b.Holder.Read(), b.Last.Read(), 1000, (long)Native.GetTickCount64(), false, out g1);
+                a.SetAdoptable(false);
+                a.MarkUserIntervened();
+                a.Release(ga);
+                var r1 = restoreAt(g1, 1000);
+                add("adopted baseline: after the holder ends user_intervened, the restore goes to the user's window", true,
+                    Tl != IntPtr.Zero && bb == Ul && g1 > 0 && restoredTo == Tl && r1.ContainsKey("rebased_to"));
+                // A clean burst: input published by the adopted generation keeps the baseline; any other input cancels.
+                long g2;
+                ga = a.Acquire(0, true, false, 1, 5000, null);
+                a.BeginInput(Tl, Ul);
+                PointerState.BaselineFor(Tl, Tl, b.Holder.Read(), b.Last.Read(), 1000, (long)Native.GetTickCount64(), false, out g2);
+                a.PublishLast(2000, new Native.POINT(), Ul);
+                a.Release(ga);
+                restoreAt(g2, 2000);
+                bool kept = restoredTo == Ul;
+                var r3 = restoreAt(g2, 2001);
+                add("adopted baseline: kept after the holder's own input, cancelled after other input", true,
+                    g2 == g1 + 1 && kept && restoredTo == IntPtr.Zero && Equals(r3["restored"], false));
+            }
         }
 
         // Before -> now: a large change is real at once; a small one only once it holds still between two polls.
@@ -2740,12 +4090,12 @@ namespace FastWinCua
             return true;
         }
 
-        private static string UiaSignature(IntPtr hwnd, int timeoutMs)
+        private static string UiaSignature(IntPtr hwnd, int timeoutMs, int runCapMs = -1)
         {
             var sw = Stopwatch.StartNew();
             TreeRead read;
             Exception error;
-            if (!RunUia(() => ReadTree(hwnd, 12, 300, timeoutMs, sw, null), timeoutMs + 100, out read, out error) ||
+            if (!RunUia(() => ReadTree(hwnd, 12, 300, timeoutMs, sw, null), runCapMs > 0 ? runCapMs : timeoutMs + 100, out read, out error) ||
                 error != null || read == null) return null;
             if (read.Truncated && sw.ElapsedMilliseconds >= timeoutMs) return null; // cut by time: not comparable
             var sb = new StringBuilder();
@@ -3060,8 +4410,25 @@ namespace FastWinCua
                     string inputText = GetStr(p, "text", "");
                     IntPtr target = InputTarget(hwnd, el);
                     CheckActionDeadline(sw);
-                    foreach (char ch in inputText)
-                        PostInput(target, Native.WM_CHAR, (IntPtr)(ch == '\n' ? '\r' : ch), IntPtr.Zero);
+                    // RichEdit (Win11 Notepad's RichEditD2DPT) drops a posted WM_CHAR '\r' but makes its line break on
+                    // WM_KEYDOWN Return; classic Edit controls need the '\r' char (a posted keydown's translated char
+                    // would land after the rest of the text).
+                    // cap: act.type_bg_richedit_newline
+                    var cls = new StringBuilder(64);
+                    Native.GetClassName(target, cls, cls.Capacity);
+                    bool keyNewline = cls.ToString().StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase);
+                    uint retData = (Native.MapVirtualKey(0x0D, 0) << 16) | 1;
+                    for (int ci = 0; ci < inputText.Length; ci++)
+                    {
+                        char ch = inputText[ci];
+                        if (ch == '\r' && ci + 1 < inputText.Length && inputText[ci + 1] == '\n') continue; // CRLF = one break
+                        if ((ch == '\n' || ch == '\r') && keyNewline)
+                        {
+                            PostInput(target, Native.WM_KEYDOWN, (IntPtr)0x0D, (IntPtr)(int)retData);
+                            PostInput(target, Native.WM_KEYUP, (IntPtr)0x0D, (IntPtr)unchecked((int)(retData | 0xC0000000u)));
+                        }
+                        else PostInput(target, Native.WM_CHAR, (IntPtr)(ch == '\n' ? '\r' : ch), IntPtr.Zero);
+                    }
                     return new Dictionary<string, object> { { "ok", true }, { "action", action }, { "chars", inputText.Length }, { "target_hwnd", target.ToInt64() } };
                 }
 
@@ -3199,19 +4566,23 @@ namespace FastWinCua
                 if (error != null) return Err(error);
                 pt = ToScreenPoint(origin, scale, x, y);
             }
+            AgentCursor.Post(pt);
 
             if (GetBool(p, "burst", false))
             {
                 // Real mouse click (SendInput) for surfaces that ignore posted clicks: shell (taskbar, Start),
                 // WinUI 3 / GPU canvases, some Electron menus. Same gate and cleanup as drag_bg burst.
+                // Swarm plan step 3: this may run on a UIA thread, so only the point (read with el.Current above) and
+                // the window rect it was computed from are returned; HandleActCore runs the burst on the command thread.
                 bool right = action == "right_click_bg";
                 CheckActionDeadline(sw);
-                var burst = SendBurst(hwnd, action, new List<Native.POINT> { pt }, 1, 0,
+                var job = NewBurstJob(hwnd, action, new List<Native.POINT> { pt }, 1, 0,
                     right ? Native.MOUSEEVENTF_RIGHTDOWN : Native.MOUSEEVENTF_LEFTDOWN,
                     right ? Native.MOUSEEVENTF_RIGHTUP : Native.MOUSEEVENTF_LEFTUP,
-                    action == "double_click_bg" ? 2 : 1, GetBool(p, "raise", false));
-                if (token.Length > 0 && burst.ContainsKey("ok") && Equals(burst["ok"], true)) burst["token"] = token;
-                return burst;
+                    action == "double_click_bg" ? 2 : 1, p);
+                job.El = useElement ? el : null;
+                job.Token = token;
+                return new Dictionary<string, object> { { "ok", true }, { "_burst_req", job } };
             }
 
             IntPtr target = DeepestChildAtPoint(hwnd, pt);
@@ -3293,6 +4664,7 @@ namespace FastWinCua
             int totalMoves = (points.Count - 1) * steps;
             if (totalMoves > 250)
                 return Err("drag_bg exceeds max 250 interpolated moves (" + totalMoves + "); lower `steps` or split into shorter strokes");
+            AgentCursor.Post(ToScreenPoint(origin, scale, points[0].X, points[0].Y));
 
             if (GetBool(p, "burst", false))
             {
@@ -3302,8 +4674,10 @@ namespace FastWinCua
                         " moves) exceeds 3500ms cap; lower `steps`/`step_delay_ms` or split into shorter strokes");
                 var dragPts = new List<Native.POINT>(points.Count);
                 foreach (var wp in points) dragPts.Add(ToScreenPoint(origin, scale, wp.X, wp.Y));
-                return SendBurst(hwnd, "drag_bg", dragPts, steps, delayMs,
-                    Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1, GetBool(p, "raise", false));
+                var job = NewBurstJob(hwnd, "drag_bg", dragPts, steps, delayMs,
+                    Native.MOUSEEVENTF_LEFTDOWN, Native.MOUSEEVENTF_LEFTUP, 1, p);
+                job.EstimateMs = estMs + BurstCleanupEstimateMs;
+                return RunBurst(RealBurstEnv(), job);
             }
             return PostDrag(hwnd, points, origin, scale, steps, delayMs);
         }
@@ -3312,71 +4686,290 @@ namespace FastWinCua
 
         // Opt-in atomic SendInput mouse input for surfaces that ignore posted mouse messages: WinUI 3 /
         // DirectInk / GPU canvases (e.g. Win11 Paint) and shell surfaces (taskbar, Start). Strictly gated to
-        // unoccluded windows fully on one monitor (the agent monitor when configured) + user idle; `raise` lifts
+        // unoccluded windows fully on one monitor (any monitor) + user idle; `raise` lifts
         // the target above normal windows (no activation) for the burst and restores its z-order. Aborts
         // immediately on any user key/mouse input without snapping away a user-moved cursor, and restores
         // cursor + foreground afterwards.
         // `burstPts` are screen points. Multi-point = drag stroke (button held across `steps` moves per segment);
         // a single point = click, repeated `clicks` times (2 = double-click).
-        private static Dictionary<string, object> SendBurst(IntPtr hwnd, string action, List<Native.POINT> burstPts,
-            int steps, int delayMs, uint downFlag, uint upFlag, int clicks, bool raise)
+        // ---- One real cursor, taken in turns (swarm plan step 3) ----
+
+        private const long BurstCleanupEstimateMs = 800; // hand-back wait + two restore attempts + settle + locked GuardFocus
+
+        // One burst: what to send and the window geometry its points were computed from.
+        private sealed class BurstJob
+        {
+            public IntPtr Hwnd;
+            public string Action, Token = "";
+            public List<Native.POINT> Pts;
+            public int Steps, DelayMs, Clicks;
+            public uint Down, Up;
+            public bool Raise;
+            public long ExpectPid;
+            public bool HaveRect;
+            public Native.RECT Rect;        // GetWindowRect when the points were computed (`moved` check)
+            public Native.RECT VisRect;     // visible rect the gate checked
+            public AutomationElement El;    // token burst: its point is re-read under the lock after a wait
+            public int PointerWaitMs = 4000;
+            public long EstimateMs;
+            public ZOrderLift Lift;
+            public double GateMs;
+        }
+
+        private static BurstJob NewBurstJob(IntPtr hwnd, string action, List<Native.POINT> pts, int steps, int delayMs,
+            uint down, uint up, int clicks, Dictionary<string, object> p)
+        {
+            var job = new BurstJob
+            {
+                Hwnd = hwnd, Action = action, Pts = pts, Steps = steps, DelayMs = delayMs, Down = down, Up = up, Clicks = clicks,
+                Raise = GetBool(p, "raise", false), ExpectPid = GetLong(p, "expect_pid", 0),
+                PointerWaitMs = Math.Max(0, Math.Min(10000, GetInt(p, "pointer_wait_ms", 4000))), // cap: act.pointer_wait_ms
+                EstimateMs = 10 + Math.Max(5, delayMs) + clicks * 50 + BurstCleanupEstimateMs
+            };
+            Native.RECT r;
+            job.HaveRect = Native.GetWindowRect(hwnd, out r);
+            job.Rect = r;
+            return job;
+        }
+
+        // What the core leaves for the publish decision (read after its settle wait).
+        private sealed class BurstSettle
+        {
+            public bool CursorOk;
+            public Native.POINT Cur;
+            public IntPtr Fg;
+            public uint? Tick;
+        }
+
+        // Everything RunBurst touches outside itself, so --selftest can drive the ordering with fakes.
+        private sealed class BurstEnv
+        {
+            public PointerState Ptr;
+            public Func<IntPtr> Fg;
+            public Func<IntPtr, bool, IntPtr> Baseline;            // (raw fg, selfHolder) -> baseline
+            public Func<IntPtr, IntPtr> RootOf;
+            public Func<uint?> Tick;
+            public Func<bool> AnyHeld;
+            public Func<BurstJob, string> WindowGone;               // null = still the window the caller checked
+            public Func<IntPtr, Native.RECT?> WindowRect;
+            public Func<BurstJob, int, bool> RefreshPoint;          // token burst, capped; false = refuse
+            public Action<int> RefreshProbe;                        // capped
+            public Func<BurstJob, IntPtr, long[], Dictionary<string, object>> Gate;   // gates + idle precheck (+ raise)
+            public Func<BurstJob, IntPtr, Action, Action<uint>, BurstSettle, Dictionary<string, object>> Core;
+            public Func<Dictionary<string, object>, IntPtr, IntPtr, bool, GuardOutcome> Guard;
+            public Action<uint> ButtonUp;
+            public Action<int> Sleep;
+        }
+
+        private static BurstEnv _realBurstEnv;
+        private static BurstEnv RealBurstEnv()
+        {
+            if (_realBurstEnv != null) return _realBurstEnv;
+            _realBurstEnv = new BurstEnv
+            {
+                Ptr = Pointer,
+                Fg = Native.GetForegroundWindow,
+                Baseline = BaselineForeground,
+                RootOf = RootOwner,
+                Tick = Native.LastInputTick,
+                AnyHeld = Native.AnyModifierOrMouseHeld,
+                WindowGone = job =>
+                {
+                    if (job.ExpectPid <= 0) return null;
+                    return WindowGoneReason(job.Hwnd, job.ExpectPid, Native.IsWindow, Native.ResolvedWindowPid,
+                        Native.IsUnresolvedUwpFrame, pid => !string.IsNullOrEmpty(Native.GetExePath(pid)));
+                },
+                WindowRect = h => { Native.RECT r; return Native.GetWindowRect(h, out r) ? (Native.RECT?)r : null; },
+                RefreshPoint = (job, capMs) =>
+                {
+                    var el = job.El;
+                    Rect rect;
+                    Exception error;
+                    if (!RunUia(() => el.Current.BoundingRectangle, capMs, out rect, out error) || error != null || rect.IsEmpty) return false;
+                    job.Pts = new List<Native.POINT> { ElementCenter(rect) };
+                    Native.RECT wr;
+                    job.HaveRect = Native.GetWindowRect(job.Hwnd, out wr);
+                    job.Rect = wr;
+                    return true;
+                },
+                RefreshProbe = capMs =>
+                {
+                    var c = _actCtx;
+                    if (c == null || !c.Verify) return;
+                    var pr = TakeProbeCapped(c.Hwnd, c.Probe, capMs);
+                    if (pr == null) c.ProbeMissed = true; else c.Probe = pr;
+                },
+                Gate = BurstGate,
+                Core = SendBurstCore,
+                Guard = (res, hwnd, baseline, noRestore) => GuardFocus(res, hwnd, baseline, noRestore),
+                ButtonUp = SendButtonUp,
+                Sleep = Thread.Sleep
+            };
+            return _realBurstEnv;
+        }
+
+        // Opt-in atomic SendInput mouse input for surfaces that ignore posted mouse messages: WinUI 3 / DirectInk / GPU
+        // canvases (e.g. Win11 Paint) and shell surfaces (taskbar, Start). Strictly gated to unoccluded windows fully on
+        // one monitor (any monitor) + user idle; `raise` lifts the target above normal windows (no
+        // activation) for the burst and restores its z-order. Aborts on any user key/mouse input without snapping away a
+        // user-moved cursor, and restores cursor + foreground afterwards. Multi-point = drag stroke; one point = click.
+        //
+        // Swarm plan step 3: the real cursor is taken in turns through the RealPointer lock. After acquiring, in order:
+        // (1) refresh the token point and the effect probe only if we waited, (2) final pid/rect check, (3) baseline,
+        // (4) gates + idle precheck. The lock covers input, cursor restore, hand-back, one locked GuardFocus and the
+        // z-order restore; effect polling runs after release.
+        private static Dictionary<string, object> RunBurst(BurstEnv env, BurstJob job)
+        {
+            var lockSw = Stopwatch.StartNew();
+            var ps = env.Ptr;
+            var grant = ps.Acquire(job.PointerWaitMs, true, true, AgentLabelNum(), job.EstimateMs, env.ButtonUp);
+            double lockMs = lockSw.Elapsed.TotalMilliseconds;
+            if (!grant.Ok)
+            {
+                var busy = ErrCode("pointer_busy", job.Action + " burst refused: the real pointer is in use by " +
+                    (grant.BusyAgent ?? "another agent") +
+                    (grant.BusyRemainingMs > 0 ? " for about " + grant.BusyRemainingMs + "ms more" : " (waited " + grant.WaitedMs + "ms)") +
+                    ". Nothing was sent; retry shortly or use a non-burst route.");
+                busy["busy_agent"] = grant.BusyAgent;
+                busy["pointer_wait_ms"] = grant.WaitedMs;
+                if (grant.Waited) busy["_burst_baseline"] = env.Baseline(env.Fg(), false);
+                return busy;
+            }
+            Dictionary<string, object> res;
+            IntPtr baseline = IntPtr.Zero;
+            bool zBack = false;
+            var heldSw = Stopwatch.StartNew();
+            try
+            {
+                res = RunBurstLocked(env, job, grant, ref baseline);
+            }
+            finally
+            {
+                // After the core's restore and the locked GuardFocus, put the window back in z-order, then release.
+                if (job.Lift != null) zBack = job.Lift.Restore();
+                ps.Release(grant);
+            }
+            if (job.Raise && !res.ContainsKey("z_restored"))
+            {
+                res["raised"] = job.Lift != null;
+                if (job.Lift != null) { res["z_restored"] = zBack; res["raise_method"] = job.Lift.Method; }
+            }
+            if (grant.Waited) res["pointer_wait_ms"] = grant.WaitedMs;
+            if (grant.Abandoned) res["pointer_abandoned"] = true;
+            if (baseline != IntPtr.Zero && !res.ContainsKey("_burst_baseline")) res["_burst_baseline"] = baseline;
+            if (job.GateMs > 0) AddT(res, "gate", job.GateMs);
+            AddT(res, "lock", lockMs);
+            return res;
+        }
+
+        private static Dictionary<string, object> RunBurstLocked(BurstEnv env, BurstJob job, PointerState.Grant grant, ref IntPtr baseline)
+        {
+            var ps = env.Ptr;
+            // (1) Refresh only after a wait: the token point (capped RunUia read, no input) and the effect probe.
+            if (grant.Waited)
+            {
+                if (job.El != null && !env.RefreshPoint(job, 200))
+                {
+                    baseline = env.Baseline(env.Fg(), true);
+                    return ErrCode("uia_timeout", job.Action + " burst refused: re-reading the target point after waiting " +
+                        grant.WaitedMs + "ms for the pointer timed out. Nothing was sent; re-read the tree before retrying.");
+                }
+                if (env.RefreshProbe != null) env.RefreshProbe(150);
+            }
+            // (2) Final check: still the window the caller checked, at the rect the points were computed from.
+            string gone = env.WindowGone(job);
+            if (gone != null)
+            {
+                baseline = env.Baseline(env.Fg(), true);
+                var d = ErrCode("window_gone", "window_gone: window " + job.Hwnd.ToInt64() + " is not the window you opened (" + gone + "). Nothing was sent.");
+                d["next"] = "Re-open it with win_open, or find it again with win_list.";
+                return d;
+            }
+            Native.RECT? nowRect = env.WindowRect(job.Hwnd);
+            if (job.HaveRect && (!nowRect.HasValue || !SameRect(nowRect.Value, job.Rect)))
+            {
+                baseline = env.Baseline(env.Fg(), true);
+                var r = nowRect.HasValue ? nowRect.Value : default(Native.RECT);
+                return ErrCode("moved", job.Action + " burst refused: the window moved or resized while waiting for the pointer (was " +
+                    job.Rect.Left + "," + job.Rect.Top + " " + (job.Rect.Right - job.Rect.Left) + "x" + (job.Rect.Bottom - job.Rect.Top) +
+                    ", now " + r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) +
+                    "). Nothing was sent; re-read the window and retry.");
+            }
+            // (3) Baseline, right before the gates; used for the hand-back, the locked GuardFocus, the late check and
+            // the LastBurst record. LastBurst is copied now and used by the idle precheck.
+            baseline = env.Baseline(env.Fg(), true);
+            long[] snap = ps.Last.Read();
+            // (4) Occlusion gate and idle precheck.
+            var refusal = env.Gate(job, baseline, snap);
+            if (refusal != null) return refusal;
+
+            IntPtr bl = baseline;
+            var settle = new BurstSettle();
+            // A right-click leaves focus with its menu: never adoptable, even mid-burst.
+            var res = env.Core(job, bl,
+                () => ps.BeginInput(env.RootOf(job.Hwnd), bl, job.Down != Native.MOUSEEVENTF_RIGHTDOWN),
+                f => ps.SetButton(f), settle);
+            object bfo;
+            if (!res.TryGetValue("_burst_focus", out bfo) || !(bfo is BurstFocus)) return res; // no input was sent
+            var bf = (BurstFocus)bfo;
+            // One locked GuardFocus (Alt unlock allowed when the user is idle); its outcome rebuilds the step's focus.
+            // A right-click menu keeps focus here (closing it before the effect poll would hide the menu).
+            var g = env.Guard(res, job.Hwnd, bl, bf.Policy == "user_intervened" || bf.Policy == "left_for_menu");
+            uint? tickPub = settle.Tick;
+            if (g.AltTapped) { env.Sleep(20); tickPub = env.Tick(); }
+            res["_burst_focus"] = new BurstFocus(bf.Policy, bf.Attempted || g.Attempted, bf.FgBefore, g.Sampled ? g.FinalFg : bf.Settled);
+            bool publish = PointerState.ShouldPublish(settle.CursorOk, bf.Policy, env.Fg(), bl, env.AnyHeld(), env.Tick(), tickPub);
+            if (publish) ps.PublishLast(tickPub.Value, settle.Cur, bl);
+            else ps.SetAdoptable(false);
+            if (bf.Policy == "user_intervened") ps.MarkUserIntervened(); // a baseline adopted from this burst is stale
+            res["_published"] = publish;
+            return res;
+        }
+
+        private static bool SameRect(Native.RECT a, Native.RECT b)
+        {
+            return a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
+        }
+
+        // Gate + idle precheck under the lock. `raise` lifts the target only after the idle and point checks.
+        private static Dictionary<string, object> BurstGate(BurstJob job, IntPtr baseline, long[] snap)
         {
             Native.RECT wRect;
-            if (!Native.GetVisibleWindowRect(hwnd, out wRect)) return Err(action + " burst: cannot read window rect");
+            if (!Native.GetVisibleWindowRect(job.Hwnd, out wRect)) return Err(job.Action + " burst: cannot read window rect");
+            job.VisRect = wRect;
             var gateSw = Stopwatch.StartNew();
-            var gate = CheckDesktopGate(hwnd, wRect, true);
-            double gateMs = gateSw.Elapsed.TotalMilliseconds;
-            ZOrderLift lift = null;
-            if (gate != null && gate.Code == "occluded" && raise)
+            var gate = CheckDesktopGate(job.Hwnd, wRect, true);
+            job.GateMs = gateSw.Elapsed.TotalMilliseconds;
+            if (gate != null && gate.Code == "occluded" && job.Raise)
             {
                 // Idle + point checks before lifting, so a refused burst never flashes the target over the user's windows.
-                var pre = BurstPreCheck(action, wRect, burstPts);
+                var pre = BurstPreCheck(job.Action, wRect, job.Pts, snap, baseline);
                 if (pre != null) return pre;
-                lift = ZOrderLift.Raise(hwnd);
-                gate = CheckDesktopGate(hwnd, wRect, true);
+                job.Lift = ZOrderLift.Raise(job.Hwnd);
+                gate = CheckDesktopGate(job.Hwnd, wRect, true);
                 if (gate != null)
                 {
-                    bool back = lift.Restore();
-                    var refusal = GateRefusal(action + " burst", gate, true);
+                    bool back = job.Lift.Restore();
+                    job.Lift = null;
+                    var refusal = GateRefusal(job.Action + " burst", gate, true);
                     refusal["z_restored"] = back;
                     return refusal;
                 }
             }
-            if (gate != null) return GateRefusal(action + " burst", gate, false);
-            Dictionary<string, object> res;
-            bool zBack = false;
-            try
-            {
-                res = SendBurstCore(hwnd, action, wRect, burstPts, steps, delayMs, downFlag, upFlag, clicks);
-            }
-            finally
-            {
-                // After the core's own cursor + foreground restore, put the window back where it was in z-order.
-                if (lift != null) zBack = lift.Restore();
-            }
-            if (raise)
-            {
-                res["raised"] = lift != null;
-                if (lift != null) { res["z_restored"] = zBack; res["raise_method"] = lift.Method; }
-            }
-            AddT(res, "gate", gateMs);
-            return res;
+            if (gate != null) return GateRefusal(job.Action + " burst", gate, false);
+            return BurstPreCheck(job.Action, wRect, job.Pts, snap, baseline);
         }
 
-        // User-idle and point-inside-window checks shared by SendBurst (before any raise) and SendBurstCore.
-        private static Dictionary<string, object> BurstPreCheck(string action, Native.RECT wRect, List<Native.POINT> burstPts)
+        // User-idle and point-inside-window checks. Input is discounted as a burst's own only when tick, cursor and
+        // foreground (this burst's baseline, possibly adopted) all equal the LastBurst snapshot taken under the lock.
+        private static Dictionary<string, object> BurstPreCheck(string action, Native.RECT wRect, List<Native.POINT> burstPts,
+            long[] snap, IntPtr baseline)
         {
             Native.POINT savedCursor;
             bool haveCursor = Native.GetCursorPos(out savedCursor);
-            IntPtr fgBefore = Native.GetForegroundWindow();
             uint? idle = Native.IdleMs();
             uint? lastTick = Native.LastInputTick();
-            bool onlyOurLastBurst = lastTick.HasValue && _lastBurstInputTick.HasValue &&
-                lastTick.Value == _lastBurstInputTick.Value &&
-                haveCursor && _hasLastBurstCursor &&
-                Math.Abs(savedCursor.X - _lastBurstCursor.X) <= 2 &&
-                Math.Abs(savedCursor.Y - _lastBurstCursor.Y) <= 2 &&
-                fgBefore == _lastBurstFg;
+            bool onlyOurLastBurst = PointerState.OnlyOurLastBurst(snap, lastTick, haveCursor, savedCursor, baseline);
             if ((!onlyOurLastBurst && (!idle.HasValue || idle.Value < 200)) || Native.AnyModifierOrMouseHeld())
             {
                 var busy = ErrCode("user_active", action + " burst refused: user input active (" +
@@ -3421,15 +5014,19 @@ namespace FastWinCua
             return root == hwnd || under == hwnd;
         }
 
-        private static Dictionary<string, object> SendBurstCore(IntPtr hwnd, string action, Native.RECT wRect,
-            List<Native.POINT> burstPts, int steps, int delayMs, uint downFlag, uint upFlag, int clicks)
+        // The stroke itself, under the pointer lock. `fgBefore` is the burst's baseline (read after the lock);
+        // `beforeFirstInput` publishes this holder and invalidates LastBurst; `button` tracks a held button.
+        private static Dictionary<string, object> SendBurstCore(BurstJob job, IntPtr fgBefore, Action beforeFirstInput,
+            Action<uint> button, BurstSettle settle)
         {
             {
-                var pre = BurstPreCheck(action, wRect, burstPts);
-                if (pre != null) return pre;
+                IntPtr hwnd = job.Hwnd;
+                string action = job.Action;
+                List<Native.POINT> burstPts = job.Pts;
+                int steps = job.Steps, delayMs = job.DelayMs, clicks = job.Clicks;
+                uint downFlag = job.Down, upFlag = job.Up;
                 Native.POINT savedCursor;
                 bool haveCursor = Native.GetCursorPos(out savedCursor);
-                IntPtr fgBefore = Native.GetForegroundWindow();
                 uint targetPid;
                 Native.GetWindowThreadProcessId(hwnd, out targetPid);
                 var screenPts = burstPts;
@@ -3439,8 +5036,11 @@ namespace FastWinCua
                 int vw = Math.Max(1, Native.GetSystemMetrics(78) - 1); // SM_CXVIRTUALSCREEN - 1
                 int vh = Math.Max(1, Native.GetSystemMetrics(79) - 1); // SM_CYVIRTUALSCREEN - 1
                 int sz = Marshal.SizeOf(typeof(Native.MOUSE_ONLY_INPUT));
+                var burstSw = Stopwatch.StartNew();
+                long lastInputAt = 0; // burstSw ms of the last SendInput/SetCursorPos (the settle tick waits 20 ms past it)
                 Func<Native.POINT, uint, bool> sendAbs = (pt, flags) =>
                 {
+                    lastInputAt = burstSw.ElapsedMilliseconds;
                     int ax = (int)Math.Round(((pt.X - vx) * 65535.0) / vw);
                     int ay = (int)Math.Round(((pt.Y - vy) * 65535.0) / vh);
                     var arr = new[]
@@ -3464,24 +5064,30 @@ namespace FastWinCua
                 string focusNote = null;
                 bool restoreTried = false;
                 bool userMovedMouse = false;
+                // Refactor plan 2026-12-10 step 2: the cleanup's focus decision travels to HandleAct on every
+                // return that ran cleanup (`ret` is the dictionary being returned; the finally block tags it).
+                Dictionary<string, object> ret = null;
+                bool leftForMenu = false, userIntervened = false, otherWindow = false, handBackAttempted = false;
+                IntPtr settledFg = IntPtr.Zero;
                 Native.POINT lastSp = screenPts[0];
-                var burstSw = Stopwatch.StartNew();
                 double cleanupMs = 0, inputMs = 0;
                 int sent = 0;
                 try
                 {
-                    if (!sendAbs(screenPts[0], Native.MOUSEEVENTF_MOVE)) return Err(action + " burst: SendInput move failed");
+                    if (beforeFirstInput != null) beforeFirstInput();
+                    AgentCursor.Post(screenPts[0]);
+                    if (!sendAbs(screenPts[0], Native.MOUSEEVENTF_MOVE)) return ret = Err(action + " burst: SendInput move failed");
                     Thread.Sleep(Math.Max(5, delayMs));
                     for (int click = 0; click < clicks; click++)
                     {
                     if (click > 0) Thread.Sleep(40); // well inside the system double-click time
-                    if (Native.AnyUserInterruptKeyHeld()) return Delivered(ErrCode("user_interrupted", action + " burst interrupted by user input (button released, cursor restored); retry when the user is idle"), click);
+                    if (Native.AnyUserInterruptKeyHeld()) return ret = Delivered(ErrCode("user_interrupted", action + " burst interrupted by user input (button released, cursor restored); retry when the user is idle"), click);
                     Native.POINT preDownCur;
                     if (Native.GetCursorPos(out preDownCur) &&
                         (Math.Abs(preDownCur.X - lastSp.X) > 24 || Math.Abs(preDownCur.Y - lastSp.Y) > 24))
                     {
                         userMovedMouse = true;
-                        return Delivered(ErrCode("user_interrupted", action + " burst interrupted by user mouse movement (button released; cursor left where the user moved it); retry when the user is idle"), click);
+                        return ret = Delivered(ErrCode("user_interrupted", action + " burst interrupted by user mouse movement (button released; cursor left where the user moved it); retry when the user is idle"), click);
                     }
                     if (!PointHitsTarget(hwnd, screenPts[0]))
                     {
@@ -3489,10 +5095,11 @@ namespace FastWinCua
                             " (" + click + " click(s) already delivered)") +
                             ": another window (a popup or dialog?) is now under the point. Re-read the screen before retrying.");
                         tc["clicks_delivered"] = click;
-                        return tc;
+                        return ret = tc;
                     }
                     // MOVE with the press: the button goes down exactly at the checked point, not where the cursor drifted.
-                    if (!sendAbs(screenPts[0], downFlag | Native.MOUSEEVENTF_MOVE)) return Err(action + " burst: SendInput down failed");
+                    if (button != null) button(upFlag); // published before the press, so a successor can lift it
+                    if (!sendAbs(screenPts[0], downFlag | Native.MOUSEEVENTF_MOVE)) return ret = Err(action + " burst: SendInput down failed");
                     downSent = true;
                     if (click == 0) sent = 1;
                     for (int segment = 1; segment < screenPts.Count; segment++)
@@ -3504,15 +5111,15 @@ namespace FastWinCua
                             // Sleep first, THEN check elapsed time, keys, and cursor drift before injecting the next move.
                             if (delayMs > 0) Thread.Sleep(delayMs);
                             if (burstSw.ElapsedMilliseconds > MaxBurstMs)
-                                return Partial(Err(action + " burst aborted: exceeded 3500ms stroke time cap (button released and cursor restored)"));
+                                return ret = Partial(Err(action + " burst aborted: exceeded 3500ms stroke time cap (button released and cursor restored)"));
                             if (Native.AnyUserInterruptKeyHeld())
-                                return Partial(ErrCode("user_interrupted", action + " burst interrupted by user input (button released, cursor restored); retry when the user is idle"));
+                                return ret = Partial(ErrCode("user_interrupted", action + " burst interrupted by user input (button released, cursor restored); retry when the user is idle"));
                             Native.POINT curNow;
                             if (Native.GetCursorPos(out curNow) &&
                                 (Math.Abs(curNow.X - lastSp.X) > 24 || Math.Abs(curNow.Y - lastSp.Y) > 24))
                             {
                                 userMovedMouse = true;
-                                return Partial(ErrCode("user_interrupted", action + " burst interrupted by user mouse movement (button released; cursor left where the user moved it); retry when the user is idle"));
+                                return ret = Partial(ErrCode("user_interrupted", action + " burst interrupted by user mouse movement (button released; cursor left where the user moved it); retry when the user is idle"));
                             }
 
                             double frac = (double)step / steps;
@@ -3521,14 +5128,16 @@ namespace FastWinCua
                                 X = (int)Math.Round(st.X + (en.X - st.X) * frac),
                                 Y = (int)Math.Round(st.Y + (en.Y - st.Y) * frac)
                             };
-                            if (!sendAbs(pt, Native.MOUSEEVENTF_MOVE)) return Partial(Err(action + " burst: SendInput move failed"));
+                            if (!sendAbs(pt, Native.MOUSEEVENTF_MOVE)) return ret = Partial(Err(action + " burst: SendInput move failed"));
+                            AgentCursor.Post(pt);
                             lastSp = pt;
                             sent++;
                         }
                     }
                     // Keep downSent set if the release fails, so the finally block retries it.
-                    if (!sendAbs(lastSp, upFlag)) return Err(action + " burst: SendInput button release failed");
+                    if (!sendAbs(lastSp, upFlag)) return ret = Err(action + " burst: SendInput button release failed");
                     downSent = false;
+                    if (button != null) button(0);
                     }
                     completed = true;
                 }
@@ -3537,7 +5146,8 @@ namespace FastWinCua
                     double cleanupStart = burstSw.Elapsed.TotalMilliseconds;
                     inputMs = cleanupStart;
                     if (downSent) sendAbs(lastSp, upFlag);
-                    if (haveCursor && !userMovedMouse) Native.SetCursorPos(savedCursor.X, savedCursor.Y);
+                    if (button != null) button(0);
+                    if (haveCursor && !userMovedMouse) { Native.SetCursorPos(savedCursor.X, savedCursor.Y); lastInputAt = burstSw.ElapsedMilliseconds; }
                     // The target app activates itself when it processes the click, a moment after SendInput
                     // returns: wait up to ~150ms for that, then hand focus back. Right-click is left alone
                     // (restoring focus would dismiss the context menu it just opened) and reported instead.
@@ -3550,8 +5160,8 @@ namespace FastWinCua
                         uint nowPid = 0;
                         if (fgNow != IntPtr.Zero) Native.GetWindowThreadProcessId(fgNow, out nowPid);
                         if (fgNow == fgBefore) focusNote = "the target had not taken focus within 150ms";
-                        else if (nowPid != targetPid) focusNote = "focus moved to another process (not restored)";
-                        else if (downFlag == Native.MOUSEEVENTF_RIGHTDOWN) focusNote = "right-click: focus left with the menu";
+                        else if (nowPid != targetPid) { focusNote = "focus moved to another process (not restored)"; otherWindow = true; }
+                        else if (downFlag == Native.MOUSEEVENTF_RIGHTDOWN) { focusNote = "right-click: focus left with the menu"; leftForMenu = true; }
                         else
                         {
                             // Two attempts: the target can finish its own click-activation just after the first
@@ -3567,15 +5177,17 @@ namespace FastWinCua
                                 uint curPid = 0;
                                 if (cur != IntPtr.Zero) Native.GetWindowThreadProcessId(cur, out curPid);
                                 if (cur == fgBefore) break;
-                                if (curPid != targetPid) { focusNote = "focus moved to another window (not restored)"; break; }
+                                if (curPid != targetPid) { focusNote = "focus moved to another window (not restored)"; otherWindow = true; break; }
                                 // Second attempt only if nobody has touched the mouse/keyboard since our input: a
                                 // user click into the target during the re-check must not be undone.
                                 uint? idleNow = Native.IdleMs();
                                 if (attempt > 0 && (!idleNow.HasValue || idleNow.Value < 40 || Native.AnyModifierOrMouseHeld()))
                                 {
                                     focusNote = "the user is active in the target; focus left there";
+                                    userIntervened = true;
                                     break;
                                 }
+                                handBackAttempted = true;
                                 rf = HandleRestoreForeground(new Dictionary<string, object>
                                 {
                                     { "hwnd", fgBefore.ToInt64() }, { "expected", cur.ToInt64() }, { "no_alt", true }
@@ -3592,34 +5204,29 @@ namespace FastWinCua
                                 focusNote = "restore failed: " + Convert.ToString(rf.ContainsKey("reason") ? rf["reason"] : rf.ContainsKey("error") ? rf["error"] : rf.ContainsKey("method") ? rf["method"] : "unknown");
                         }
                     }
-                    IntPtr expectedFg = (fgBefore != IntPtr.Zero && Native.IsWindow(fgBefore)) ? fgBefore : Native.GetForegroundWindow();
-                    // Wait one Windows RIT tick so our own SendInput/SetCursorPos timestamp settles, then
-                    // arm `onlyOurLastBurst` ONLY if the stroke completed cleanly and the user did not move
-                    // the cursor or switch focus during cleanup.
-                    Thread.Sleep(20);
+                    // Our own SendInput/SetCursorPos timestamps lag: read the settle tick no earlier than 20 ms after
+                    // the last of them (the hand-back poll above usually covers it). RunBurst publishes the LastBurst
+                    // record from this only if the stroke completed, the cursor is back, and focus is on the baseline.
+                    long sinceInput = burstSw.ElapsedMilliseconds - lastInputAt;
+                    if (sinceInput < 20) Thread.Sleep((int)(20 - sinceInput));
                     Native.POINT settledCur = default(Native.POINT);
                     bool settledCursorOk = completed && haveCursor && Native.GetCursorPos(out settledCur) &&
                         Math.Abs(settledCur.X - savedCursor.X) <= 2 && Math.Abs(settledCur.Y - savedCursor.Y) <= 2;
-                    IntPtr settledFg = Native.GetForegroundWindow();
+                    settledFg = Native.GetForegroundWindow();
+                    if (settle != null)
+                    {
+                        settle.Tick = Native.LastInputTick();
+                        settle.CursorOk = settledCursorOk;
+                        settle.Cur = settledCur;
+                        settle.Fg = settledFg;
+                    }
                     // Measured after cleanup settles, whatever the path: true when focus ended somewhere else
                     // (right-click menu, Start, a window of another process the click opened, a refused restore).
                     focusTaken = fgBefore != IntPtr.Zero && settledFg != fgBefore;
                     focusRestored = restoreTried && !focusTaken;
                     if (focusTaken && focusNote == null) focusNote = "focus moved after the burst";
-                    if (settledCursorOk && settledFg == expectedFg && !Native.AnyModifierOrMouseHeld())
-                    {
-                        _lastBurstInputTick = Native.LastInputTick();
-                        _lastBurstCursor = settledCur;
-                        _hasLastBurstCursor = true;
-                        _lastBurstFg = settledFg;
-                    }
-                    else
-                    {
-                        _lastBurstInputTick = null;
-                        _hasLastBurstCursor = false;
-                        _lastBurstFg = IntPtr.Zero;
-                    }
                     cleanupMs = burstSw.Elapsed.TotalMilliseconds - cleanupStart;
+                    if (ret != null) ret["_burst_focus"] = new BurstFocus(BurstFocusPolicy(leftForMenu, userIntervened, otherWindow), handBackAttempted, fgBefore, settledFg);
                 }
                 var okRes = new Dictionary<string, object>
                 {
@@ -3628,6 +5235,7 @@ namespace FastWinCua
                     { "focus_changed", focusTaken }, { "focus_restored", focusRestored }
                 };
                 if (focusTaken && focusNote != null) okRes["focus_note"] = focusNote;
+                okRes["_burst_focus"] = new BurstFocus(BurstFocusPolicy(leftForMenu, userIntervened, otherWindow), handBackAttempted, fgBefore, settledFg);
                 AddT(okRes, "input", inputMs);
                 AddT(okRes, "cleanup", cleanupMs); // release, cursor restore, focus hand-back wait, settle
                 return okRes;
@@ -3637,7 +5245,8 @@ namespace FastWinCua
         private static Dictionary<string, object> PostDrag(IntPtr hwnd, List<Native.POINT> points, Native.POINT origin,
             double scale, int steps, int delayMs)
         {
-            IntPtr target = DeepestChildAtPoint(hwnd, ToScreenPoint(origin, scale, points[0].X, points[0].Y));
+            var screen0 = ToScreenPoint(origin, scale, points[0].X, points[0].Y);
+            IntPtr target = DeepestChildAtPoint(hwnd, screen0);
             for (int i = 0; i < points.Count; i++)
             {
                 var point = ToScreenPoint(origin, scale, points[i].X, points[i].Y);
@@ -3648,6 +5257,7 @@ namespace FastWinCua
             }
 
             IntPtr last = PackPoint(points[0]);
+            int toScreenX = screen0.X - points[0].X, toScreenY = screen0.Y - points[0].Y; // overlay: the stroke in screen px
             var held = (IntPtr)Native.MK_LBUTTON;
             PostInput(target, Native.WM_MOUSEMOVE, IntPtr.Zero, last);
             PostInput(target, Native.WM_LBUTTONDOWN, held, last);
@@ -3668,6 +5278,7 @@ namespace FastWinCua
                         if (delayMs > 0) Thread.Sleep(delayMs);
                         IntPtr next = PackPoint(point);
                         PostInput(target, Native.WM_MOUSEMOVE, held, next);
+                        AgentCursor.Post(point.X + toScreenX, point.Y + toScreenY);
                         last = next;
                     }
                 }
@@ -3729,6 +5340,7 @@ namespace FastWinCua
             }
             IntPtr target = InputTarget(hwnd, el);
             CheckActionDeadline(sw);
+            AgentCursor.Post(pt);
             int delta = (up ? 120 : -120) * amount;
             PostInput(target, Native.WM_MOUSEWHEEL, (IntPtr)(delta << 16), PackPoint(pt));
             result["target_hwnd"] = target.ToInt64();
@@ -3793,7 +5405,7 @@ namespace FastWinCua
                 return Err("menu_path must contain menu labels");
 
             IntPtr menu = Native.GetMenu(hwnd);
-            if (menu == IntPtr.Zero) return Err("Window has no classic Win32 menu; use UIA invoke for custom, ribbon, or UWP menus");
+            if (menu == IntPtr.Zero) return InvokeUiaMenu(hwnd, parts, GetInt(p, "timeout_ms", 2000)); // cap: act.menu_uia
             var caption = new StringBuilder(512);
             for (int depth = 0; depth < parts.Count; depth++)
             {
@@ -3823,6 +5435,94 @@ namespace FastWinCua
                 if (menu == IntPtr.Zero) return Err("Menu item has no submenu: " + label);
             }
             return Err("menu_path must identify a command");
+        }
+
+        // No classic menu (WinUI/UWP, e.g. Win11 Notepad): walk the path through UIA MenuItems in one step. Each
+        // level is expanded (or invoked) and the next label awaited, so the app's own menu stays open; it may take
+        // the foreground while it does, and HandleAct's focus guard hands it back once the step ends.
+        private static Dictionary<string, object> InvokeUiaMenu(IntPtr hwnd, List<string> parts, int timeoutMs)
+        {
+            timeoutMs = Math.Max(200, Math.Min(8000, timeoutMs));
+            AutomationElement root;
+            try { root = AutomationElement.FromHandle(hwnd); }
+            catch (Exception e) { return Err("Window has no classic Win32 menu and UIA could not read it: " + e.Message); }
+            int pid = (int)Native.ResolvedWindowPid(hwnd);
+            for (int depth = 0; depth < parts.Count; depth++)
+            {
+                string label = parts[depth].Trim();
+                var sw = Stopwatch.StartNew();
+                AutomationElement item = FindUiaMenuItem(root, pid, label);
+                while (item == null && depth > 0 && sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    Thread.Sleep(25);
+                    item = FindUiaMenuItem(root, pid, label);
+                }
+                if (item == null)
+                    return Err(depth == 0
+                        ? "Window has no classic Win32 menu and no UIA menu item '" + label + "'; use win_tree and invoke"
+                        : "Menu item not found after opening '" + parts[depth - 1].Trim() + "': " + label);
+                try { if (!item.Current.IsEnabled) return Err("Menu item is disabled: " + label); } catch { }
+                bool last = depth == parts.Count - 1;
+                try
+                {
+                    object pat;
+                    if (!last && item.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) ((ExpandCollapsePattern)pat).Expand();
+                    else if (item.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) ((InvokePattern)pat).Invoke();
+                    else if (item.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) ((ExpandCollapsePattern)pat).Expand();
+                    else return Err("Menu item cannot be invoked or expanded: " + label);
+                }
+                catch (Exception e) { return Err("Menu item '" + label + "' failed: " + e.Message); }
+                if (last) return new Dictionary<string, object> { { "ok", true }, { "action", "menu" }, { "route", "uia" } };
+            }
+            return Err("menu_path must identify a command");
+        }
+
+        private static readonly Condition MenuItemCondition =
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem);
+
+        // A WinUI menu's items live in the window's own tree or in a popup host window of the same process.
+        private static AutomationElement FindUiaMenuItem(AutomationElement root, int pid, string label)
+        {
+            var hit = MatchMenuItem(root, label);
+            if (hit != null || pid == 0) return hit;
+            try
+            {
+                int rootHwnd = root.Current.NativeWindowHandle;
+                var tops = AutomationElement.RootElement.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, pid));
+                foreach (AutomationElement top in tops)
+                {
+                    try { if (top.Current.NativeWindowHandle == rootHwnd) continue; } catch { }
+                    hit = MatchMenuItem(top, label);
+                    if (hit != null) return hit;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // Exact label first ("Save" must not pick "Save as"); else the first item whose name starts with it.
+        private static AutomationElement MatchMenuItem(AutomationElement scope, string label)
+        {
+            string want = NormMenuName(label);
+            try
+            {
+                AutomationElement prefix = null;
+                foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, MenuItemCondition))
+                {
+                    string n;
+                    try { if (e.Current.IsOffscreen) continue; n = NormMenuName(e.Current.Name); } catch { continue; }
+                    if (n == want) return e;
+                    if (prefix == null && n.StartsWith(want + " ", StringComparison.Ordinal)) prefix = e;
+                }
+                return prefix;
+            }
+            catch { return null; }
+        }
+
+        private static string NormMenuName(string s)
+        {
+            return MenuLabel(s ?? "").Replace("…", "").Replace("...", "").Trim().ToLowerInvariant();
         }
 
         private static string MenuLabel(string caption)
@@ -3920,6 +5620,11 @@ namespace FastWinCua
                     if (!CopyDesktopPixels(raw, rc, visBounds)) return Err("PrintWindow produced no usable image and BitBlt failed");
                     captureMethod = "bitblt_fallback";
                 }
+                // PrintWindow draws at the window's physical size, top-left. On a monitor whose DPI differs from the
+                // system DPI this system-aware worker's rect is scaled, so stretch the drawn part over the whole
+                // frame: screenshot pixels then map through `scale` to the same screen points clicks use.
+                int srcW = w, srcH = h;
+                if (captureMethod == "print_window") PrintedSize(hwnd, raw, ref srcW, ref srcH);
 
                 var result = new Dictionary<string, object>
                 {
@@ -3931,13 +5636,13 @@ namespace FastWinCua
                 Bitmap finalBmp = raw;
                 try
                 {
-                    if (meta.Scale < 1.0)
+                    if (meta.Scale < 1.0 || srcW != w || srcH != h)
                     {
                         finalBmp = new Bitmap(tw, th, PixelFormat.Format32bppRgb);
                         using (var g = Graphics.FromImage(finalBmp))
                         {
                             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.DrawImage(raw, 0, 0, tw, th);
+                            g.DrawImage(raw, new Rectangle(0, 0, tw, th), new Rectangle(0, 0, srcW, srcH), GraphicsUnit.Pixel);
                         }
                     }
                     if (!string.IsNullOrWhiteSpace(outFile))
@@ -3965,6 +5670,34 @@ namespace FastWinCua
             }
         }
 
+        // The size PrintWindow drew at: the physical window size when it is smaller than the bitmap and everything
+        // right of and below it is still untouched black (live-swarm: 840x600 drawn into a 1050x750 frame).
+        private static void PrintedSize(IntPtr hwnd, Bitmap raw, ref int srcW, ref int srcH)
+        {
+            Native.RECT phys;
+            if (!Native.GetPhysicalWindowRect(hwnd, out phys)) return;
+            int pw = phys.Right - phys.Left, ph = phys.Bottom - phys.Top;
+            if (pw <= 0 || ph <= 0 || pw > raw.Width || ph > raw.Height || (pw == raw.Width && ph == raw.Height)) return;
+            if (!UntouchedBeyond(raw, pw, ph)) return;
+            srcW = pw;
+            srcH = ph;
+        }
+
+        // Pure for --selftest: the strip right of x=pw and the strip below y=ph are still zero (never drawn), sampled
+        // along two full columns and two full rows of each strip.
+        internal static bool UntouchedBeyond(Bitmap raw, int pw, int ph)
+        {
+            int W = raw.Width, H = raw.Height;
+            Func<int, int, bool> lit = (x, y) => (raw.GetPixel(x, y).ToArgb() & 0xFFFFFF) != 0;
+            if (pw < W)
+                foreach (int x in new[] { pw + (W - pw) / 2, W - 1 })
+                    for (int y = 0; y < H; y += 2) if (lit(x, y)) return false;
+            if (ph < H)
+                foreach (int y in new[] { ph + (H - ph) / 2, H - 1 })
+                    for (int x = 0; x < W; x += 2) if (lit(x, y)) return false;
+            return true;
+        }
+
         private static bool IsBlackFrame(Bitmap image)
         {
             for (int row = 0; row < 4; row++)
@@ -3981,6 +5714,10 @@ namespace FastWinCua
         private static bool IsKnownTransparentOverlay(IntPtr hwnd)
         {
             if ((Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_TRANSPARENT) == 0) return false;
+            // Swarm plan step 5: every agent's own cursor overlay (untitled; matched by class).
+            var cls = new StringBuilder(64);
+            Native.GetClassName(hwnd, cls, cls.Capacity);
+            if (string.Equals(cls.ToString(), AgentCursor.ClassName, StringComparison.Ordinal)) return true;
             var sb = new StringBuilder(128);
             Native.GetWindowText(hwnd, sb, sb.Capacity);
             string title = sb.ToString();
@@ -3989,7 +5726,7 @@ namespace FastWinCua
         }
 
         // Desktop pixels at `bounds` are provably this window's (and real-mouse input lands on it) only when it is a
-        // visible top-level window, fully on ONE monitor (the agent monitor when one is configured), and no visible
+        // visible top-level window, fully on ONE monitor (any monitor), and no visible
         // window above it in z-order overlaps it. Returns null when clear, else why (+ covering windows + a fix).
         private static GateResult CheckDesktopGate(IntPtr hwnd, Native.RECT bounds, bool wantSuggestion)
         {
@@ -4010,32 +5747,13 @@ namespace FastWinCua
                 return g;
             }
 
+            // The agent monitor is only where windows are parked, never a limit: a window on any monitor qualifies.
             MonitorDesc here = MonitorOfRect(bounds);
-            if (AgentDevice != null)
+            g.Monitor = here;
+            if (here == null || !RectContains(here.Bounds, bounds))
             {
-                var agent = AgentMonitor();
-                if (agent == null)
-                {
-                    g.Code = "off_monitor";
-                    g.Reason = "agent monitor " + AgentDevice + " is not connected (see win_list `monitors`)";
-                    return g;
-                }
-                g.Monitor = agent;
-                if (!RectContains(agent.Bounds, bounds))
-                {
-                    g.Code = "off_monitor";
-                    g.Reason = "target is not fully on the agent monitor " + agent.Device +
-                        (here != null && here.Device != agent.Device ? " (it is on " + here.Device + ")" : " (it crosses the monitor edge)");
-                }
-            }
-            else
-            {
-                g.Monitor = here;
-                if (here == null || !RectContains(here.Bounds, bounds))
-                {
-                    g.Code = "off_monitor";
-                    g.Reason = "target is not fully on one monitor" + (here != null ? " (it crosses the edge of " + here.Device + ")" : "");
-                }
+                g.Code = "off_monitor";
+                g.Reason = "target is not fully on one monitor" + (here != null ? " (it crosses the edge of " + here.Device + ")" : "");
             }
 
             // Walk everything above the target in z-order: overlapping ones cover it; all of them on the monitor
@@ -4102,19 +5820,7 @@ namespace FastWinCua
                 foreach (var o in obst) if (RectsOverlap(o, r)) return false;
                 return true;
             };
-            // The machine's park frame, when it is on this monitor and clear, is the natural answer.
-            if (ParkFrame.HasValue && RectContains(mon.Bounds, ParkFrame.Value))
-            {
-                var pf = ParkFrame.Value;
-                var pfVis = new Native.RECT { Left = pf.Left + 8, Top = pf.Top, Right = pf.Right - 8, Bottom = pf.Bottom - 8 };
-                if (clear(pfVis))
-                    return new Dictionary<string, object>
-                    {
-                        { "action", "set_frame" }, { "x", pf.Left }, { "y", pf.Top }, { "width", pf.Right - pf.Left },
-                        { "height", pf.Bottom - pf.Top }, { "why", "the machine's park frame on " + mon.Device + " is clear; take a new win_screenshot after moving" }
-                    };
-            }
-            int w = Math.Min(vis.Right - vis.Left, work.Right - work.Left);
+            int w =Math.Min(vis.Right - vis.Left, work.Right - work.Left);
             int h = Math.Min(vis.Bottom - vis.Top, work.Bottom - work.Top);
             var xs = new List<int> { work.Left, work.Right - w, vis.Left };
             var ys = new List<int> { work.Top, work.Bottom - h, vis.Top };
@@ -4298,6 +6004,438 @@ namespace FastWinCua
                 }
             }
             finally { Native.ReleaseDC(IntPtr.Zero, desktop); }
+        }
+    }
+
+    // Swarm plan step 5 (#4): this agent's labelled cursor overlay. An untitled, click-through, never-activated,
+    // capture-excluded layered window on its own thread with its own message loop, started on first use. Acts post the
+    // latest point (non-blocking: two interlocked writes and at most one PostMessage); the thread moves the marker at
+    // most 60 times a second and fades it out after 3 s idle. Only agent workers (with a label) draw anything.
+    internal static class AgentCursor
+    {
+        public const string ClassName = "FastWinCUA.AgentCursor";
+        // Same colours as lib/agent-registry.mjs AGENT_COLORS, by label number.
+        private static readonly int[] Colors = { 0xE5484D, 0x3E63DD, 0x30A46C, 0xF76B15, 0x8E4EC6, 0x12A594 };
+
+        private const uint WM_DESTROY = 0x0002, WM_CLOSE = 0x0010, WM_MOUSEACTIVATE = 0x0021, WM_NCHITTEST = 0x0084,
+            WM_TIMER = 0x0113, WM_DPICHANGED = 0x02E0, WM_APP_POINT = 0x8001;
+        private const int WS_EX_LAYERED = 0x00080000, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOOLWINDOW = 0x00000080;
+        private const uint WS_POPUP = 0x80000000, WDA_EXCLUDEFROMCAPTURE = 0x11, ULW_ALPHA = 2;
+        private const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
+        private const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4, MA_NOACTIVATE = 3, HTTRANSPARENT = -1;
+        private const int MoveTimer = 1, IdleTimer = 2, FadeTimer = 3;
+        private const int MinMoveMs = 16, IdleMs = 3000, FadeStepMs = 30, FadeStep = 40;
+
+        private delegate IntPtr WndProcFn(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WNDCLASSEX
+        {
+            public int cbSize;
+            public uint style;
+            public WndProcFn lpfnWndProc;
+            public int cbClsExtra, cbWndExtra;
+            public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+            public string lpszMenuName, lpszClassName;
+            public IntPtr hIconSm;
+        }
+        [StructLayout(LayoutKind.Sequential)] private struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public int biSize, biWidth, biHeight;
+            public short biPlanes, biBitCount;
+            public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowEx(int exStyle, string cls, string title, uint style, int x, int y, int w, int h,
+            IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+        [DllImport("user32.dll")] private static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] private static extern int GetMessage(out Native.MSG msg, IntPtr hwnd, uint first, uint last);
+        [DllImport("user32.dll")] private static extern bool TranslateMessage(ref Native.MSG msg);
+        [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref Native.MSG msg);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern void PostQuitMessage(int code);
+        [DllImport("user32.dll")] private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint ms, IntPtr proc);
+        [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
+        [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref Native.POINT dst, ref SIZE size, IntPtr hdcSrc,
+            ref Native.POINT src, int key, ref BLENDFUNCTION blend, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, IntPtr dst, IntPtr size, IntPtr hdcSrc,
+            IntPtr src, int key, ref BLENDFUNCTION blend, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Native.POINT pt, uint flags);
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+        [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        private static volatile bool _enabled;
+        private static string _label = "";
+        private static int _rgb;
+        private static long _point;            // latest point, packed (x << 32) | (uint)y
+        private static long _seq;              // bumped after each _point write
+        private static int _started, _wake;    // thread started; a WM_APP_POINT is already queued
+        private static IntPtr _hwnd;           // read with Volatile semantics via Interlocked
+        private static Thread _thread;
+        private static WndProcFn _proc;        // static: never collected while the class is registered
+        private static readonly ManualResetEvent Ready = new ManualResetEvent(false);
+        public static string OffReason;
+
+        // Overlay thread only.
+        private static readonly Stopwatch Clock = Stopwatch.StartNew();
+        private static long _appliedSeq, _lastMoveMs = -1000;
+        private static bool _moveTimerOn, _shown;
+        private static int _alpha;
+        private static uint _dpi;
+        private static int _w, _h, _hot;
+        private static IntPtr _memDc, _dib, _oldBmp;
+
+        public static bool Enabled { get { return _enabled; } }
+        public static IntPtr Hwnd { get { return Interlocked.CompareExchange(ref _hwnd, IntPtr.Zero, IntPtr.Zero); } }
+
+        // Config: FASTWINCUA_CURSOR_OVERLAY (lib/agent-display.mjs cursor_overlay, default on) and an agent label.
+        public static void Configure(string label)
+        {
+            string env = (Environment.GetEnvironmentVariable("FASTWINCUA_CURSOR_OVERLAY") ?? "").Trim();
+            ConfigureFor(label, !Regex.IsMatch(env, "^(0|false|off|no|none)$", RegexOptions.IgnoreCase));
+        }
+
+        internal static void ConfigureFor(string label, bool on)
+        {
+            var m = Regex.Match(label ?? "", @"^A([1-9][0-9]?)$");
+            if (!on || !m.Success) { _enabled = false; return; }
+            _label = label;
+            _rgb = Colors[(int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) - 1) % Colors.Length];
+            _enabled = true;
+        }
+
+        // Latest point wins. Never blocks: the first call starts the thread, later calls only post a wake-up.
+        public static void Post(int x, int y)
+        {
+            if (!_enabled) return;
+            Interlocked.Exchange(ref _point, ((long)x << 32) | (uint)y);
+            Interlocked.Increment(ref _seq);
+            EnsureStarted();
+            if (Interlocked.Exchange(ref _wake, 1) == 0)
+            {
+                IntPtr h = Hwnd;
+                if (h != IntPtr.Zero) Native.PostMessage(h, WM_APP_POINT, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        public static void Post(Native.POINT pt) { Post(pt.X, pt.Y); }
+
+        // A point in physical screen px (the isolated browser's DIPs on a 100% agent monitor) -> this process's
+        // coordinate space (the worker is system-DPI-aware, so a monitor at another scale is virtualized).
+        public static void PostPhysical(int x, int y)
+        {
+            if (!_enabled) return;
+            var pt = PhysicalToProcess(new Native.POINT { X = x, Y = y });
+            Post(pt.X, pt.Y);
+        }
+
+        // Maps through the monitor's rect as seen per-monitor-aware (physical) and with this thread's own awareness.
+        internal static Native.POINT PhysicalToProcess(Native.POINT pt)
+        {
+            try
+            {
+                IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4)); // PER_MONITOR_AWARE_V2
+                if (old == IntPtr.Zero) return pt;
+                IntPtr mon;
+                var phys = new Native.MONITORINFOEX { Size = Marshal.SizeOf(typeof(Native.MONITORINFOEX)) };
+                bool okPhys;
+                try
+                {
+                    mon = MonitorFromPoint(pt, Native.MONITOR_DEFAULTTONEAREST);
+                    okPhys = mon != IntPtr.Zero && Native.GetMonitorInfo(mon, ref phys);
+                }
+                finally { SetThreadDpiAwarenessContext(old); }
+                var mine = new Native.MONITORINFOEX { Size = Marshal.SizeOf(typeof(Native.MONITORINFOEX)) };
+                if (!okPhys || !Native.GetMonitorInfo(mon, ref mine)) return pt;
+                int pw = phys.Monitor.Right - phys.Monitor.Left, ph = phys.Monitor.Bottom - phys.Monitor.Top;
+                if (pw <= 0 || ph <= 0) return pt;
+                double sx = (double)(mine.Monitor.Right - mine.Monitor.Left) / pw, sy = (double)(mine.Monitor.Bottom - mine.Monitor.Top) / ph;
+                return new Native.POINT
+                {
+                    X = mine.Monitor.Left + (int)Math.Round((pt.X - phys.Monitor.Left) * sx),
+                    Y = mine.Monitor.Top + (int)Math.Round((pt.Y - phys.Monitor.Top) * sy)
+                };
+            }
+            catch (EntryPointNotFoundException) { return pt; }
+        }
+
+        // Centre of a rect the act already has (a UIA cached rect); empty = no move.
+        public static void PostRect(Rect r)
+        {
+            if (!_enabled || r.IsEmpty || double.IsInfinity(r.Width) || r.Width <= 0 || r.Height <= 0) return;
+            Post((int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2));
+        }
+
+        internal static void EnsureStarted()
+        {
+            if (_started != 0 || Interlocked.CompareExchange(ref _started, 1, 0) != 0) return;
+            var t = new Thread(Run) { IsBackground = true, Name = "agent-cursor" };
+            t.SetApartmentState(ApartmentState.STA);
+            _thread = t;
+            t.Start();
+        }
+
+        // Waits (bounded) for the window; for --selftest.
+        internal static IntPtr WaitWindow(int ms)
+        {
+            Ready.WaitOne(ms);
+            return Hwnd;
+        }
+
+        public static void Shutdown()
+        {
+            IntPtr h = Hwnd;
+            if (h != IntPtr.Zero) Native.PostMessage(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            var t = _thread;
+            if (t != null) t.Join(500);
+        }
+
+        private static void TurnOff(string why)
+        {
+            _enabled = false;
+            OffReason = why;
+            try { Console.Error.WriteLine("fastwincua: cursor overlay off: " + why); } catch { }
+        }
+
+        private static void Run()
+        {
+            try
+            {
+                // The window shares the worker's DPI awareness (measured: system-aware on this PC), so act points need
+                // no conversion; web points arrive as physical px and are converted on the way in (PostPhysical).
+                IntPtr inst = GetModuleHandle(null);
+                if (_proc == null) _proc = WndProc;
+                var wc = new WNDCLASSEX { cbSize = Marshal.SizeOf(typeof(WNDCLASSEX)), lpfnWndProc = _proc, hInstance = inst, lpszClassName = ClassName };
+                RegisterClassEx(ref wc); // 0 = already registered by an earlier start in this process: still usable
+                IntPtr h = CreateWindowEx(WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST,
+                    ClassName, null, WS_POPUP, 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, inst, IntPtr.Zero);
+                if (h == IntPtr.Zero) { TurnOff("CreateWindowEx failed (Win32 error " + Marshal.GetLastWin32Error() + ")"); return; }
+                if (!SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    DestroyWindow(h);
+                    TurnOff("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (Win32 error " + err +
+                        "), so the marker would show in screenshots and effect checks");
+                    return;
+                }
+                Interlocked.Exchange(ref _hwnd, h);
+                Ready.Set();
+                Interlocked.Exchange(ref _wake, 0);
+                OnPoint(h); // a point posted before the window existed
+                Native.MSG msg;
+                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
+            }
+            catch (Exception ex) { TurnOff("overlay thread failed: " + ex.Message); }
+            finally
+            {
+                Interlocked.Exchange(ref _hwnd, IntPtr.Zero);
+                FreeBitmap();
+                Ready.Set();
+            }
+        }
+
+        private static IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
+        {
+            try
+            {
+                switch (msg)
+                {
+                    case WM_APP_POINT: Interlocked.Exchange(ref _wake, 0); OnPoint(hwnd); return IntPtr.Zero;
+                    case WM_TIMER: OnTimer(hwnd, (int)w.ToInt64()); return IntPtr.Zero;
+                    case WM_MOUSEACTIVATE: return new IntPtr(MA_NOACTIVATE);
+                    case WM_NCHITTEST: return new IntPtr(HTTRANSPARENT);
+                    case WM_DPICHANGED: return IntPtr.Zero; // keep our size; the next move re-renders for the new DPI
+                    case WM_CLOSE: DestroyWindow(hwnd); return IntPtr.Zero;
+                    case WM_DESTROY: PostQuitMessage(0); return IntPtr.Zero;
+                }
+            }
+            catch { }
+            return DefWindowProc(hwnd, msg, w, l);
+        }
+
+        // Coalesce to at most one move per MinMoveMs; a pending timer applies whatever point is latest by then.
+        private static void OnPoint(IntPtr hwnd)
+        {
+            if (_moveTimerOn || Interlocked.Read(ref _seq) == _appliedSeq) return;
+            long wait = MinMoveMs - (Clock.ElapsedMilliseconds - _lastMoveMs);
+            if (wait > 0)
+            {
+                _moveTimerOn = true;
+                SetTimer(hwnd, (UIntPtr)MoveTimer, (uint)wait, IntPtr.Zero);
+                return;
+            }
+            ApplyLatest(hwnd);
+        }
+
+        private static void OnTimer(IntPtr hwnd, int id)
+        {
+            if (id == MoveTimer)
+            {
+                KillTimer(hwnd, (UIntPtr)MoveTimer);
+                _moveTimerOn = false;
+                ApplyLatest(hwnd);
+            }
+            else if (id == IdleTimer)
+            {
+                KillTimer(hwnd, (UIntPtr)IdleTimer);
+                SetTimer(hwnd, (UIntPtr)FadeTimer, FadeStepMs, IntPtr.Zero);
+            }
+            else if (id == FadeTimer)
+            {
+                _alpha = Math.Max(0, _alpha - FadeStep);
+                if (_alpha == 0)
+                {
+                    KillTimer(hwnd, (UIntPtr)FadeTimer);
+                    ShowWindow(hwnd, SW_HIDE);
+                    _shown = false;
+                    return;
+                }
+                var blend = Blend(_alpha);
+                UpdateLayeredWindow(hwnd, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref blend, ULW_ALPHA);
+            }
+        }
+
+        private static BLENDFUNCTION Blend(int alpha)
+        {
+            return new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = (byte)alpha, AlphaFormat = 1 }; // AC_SRC_OVER, AC_SRC_ALPHA
+        }
+
+        private static void ApplyLatest(IntPtr hwnd)
+        {
+            long seq = Interlocked.Read(ref _seq);
+            if (seq == _appliedSeq) return;
+            _appliedSeq = seq;
+            long v = Interlocked.Read(ref _point);
+            var pt = new Native.POINT { X = (int)(v >> 32), Y = unchecked((int)(v & 0xFFFFFFFFL)) };
+            _lastMoveMs = Clock.ElapsedMilliseconds;
+            uint dpi = DpiAt(pt);
+            if (_memDc == IntPtr.Zero || dpi != _dpi) Render(dpi);
+            if (_memDc == IntPtr.Zero) return;
+            KillTimer(hwnd, (UIntPtr)FadeTimer);
+            _alpha = 255;
+            var blend = Blend(_alpha);
+            var dst = new Native.POINT { X = pt.X - _hot, Y = pt.Y - _hot };
+            var size = new SIZE { cx = _w, cy = _h };
+            var src = new Native.POINT();
+            IntPtr screen = Native.GetDC(IntPtr.Zero);
+            try { UpdateLayeredWindow(hwnd, screen, ref dst, ref size, _memDc, ref src, 0, ref blend, ULW_ALPHA); }
+            finally { Native.ReleaseDC(IntPtr.Zero, screen); }
+            if (!_shown)
+            {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                Native.SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // HWND_TOPMOST
+                _shown = true;
+            }
+            SetTimer(hwnd, (UIntPtr)IdleTimer, IdleMs, IntPtr.Zero); // same id: restarts the idle clock
+        }
+
+        private static uint DpiAt(Native.POINT pt)
+        {
+            try
+            {
+                uint dx, dy;
+                IntPtr mon = MonitorFromPoint(pt, Native.MONITOR_DEFAULTTONEAREST);
+                if (mon != IntPtr.Zero && Native.GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 48) return dx;
+            }
+            catch { }
+            return 96;
+        }
+
+        private static void FreeBitmap()
+        {
+            if (_memDc != IntPtr.Zero)
+            {
+                if (_oldBmp != IntPtr.Zero) SelectObject(_memDc, _oldBmp);
+                DeleteDC(_memDc);
+            }
+            if (_dib != IntPtr.Zero) DeleteObject(_dib);
+            _memDc = _dib = _oldBmp = IntPtr.Zero;
+        }
+
+        // Arrow (tip = hotspot) plus a label pill, in the agent's colour with a white edge; premultiplied BGRA.
+        private static void Render(uint dpi)
+        {
+            FreeBitmap();
+            float k = dpi / 96f, m = 2f * k;
+            var color = System.Drawing.Color.FromArgb(255, (_rgb >> 16) & 0xFF, (_rgb >> 8) & 0xFF, _rgb & 0xFF);
+            float[] ax = { 0f, 0f, 4.6f, 7.6f, 10.6f, 7.7f, 13.8f };
+            float[] ay = { 0f, 19.5f, 15f, 21.8f, 20.5f, 13.8f, 13.8f };
+            var arrow = new System.Drawing.PointF[ax.Length];
+            for (int i = 0; i < ax.Length; i++) arrow[i] = new System.Drawing.PointF(m + ax[i] * k, m + ay[i] * k);
+            using (var font = new System.Drawing.Font("Segoe UI", 12f * k, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel))
+            {
+                System.Drawing.SizeF ts;
+                using (var tmp = new System.Drawing.Bitmap(1, 1))
+                using (var tg = System.Drawing.Graphics.FromImage(tmp))
+                    ts = tg.MeasureString(_label, font, System.Drawing.PointF.Empty, System.Drawing.StringFormat.GenericTypographic);
+                float px = m + 12f * k, py = m + 16f * k, padX = 4f * k, padY = 2f * k;
+                float pw = ts.Width + 2 * padX, ph = ts.Height + 2 * padY;
+                int w = (int)Math.Ceiling(px + pw + m), h = (int)Math.Ceiling(Math.Max(py + ph, m + 22f * k) + m);
+                using (var bmp = new System.Drawing.Bitmap(w, h, PixelFormat.Format32bppPArgb))
+                {
+                    using (var g = System.Drawing.Graphics.FromImage(bmp))
+                    using (var fill = new System.Drawing.SolidBrush(color))
+                    using (var edge = new System.Drawing.Pen(System.Drawing.Color.White, 1.5f * k) { LineJoin = LineJoin.Round })
+                    using (var path = new GraphicsPath())
+                    using (var pill = new GraphicsPath())
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                        g.Clear(System.Drawing.Color.Transparent);
+                        path.AddPolygon(arrow);
+                        g.FillPath(fill, path);
+                        g.DrawPath(edge, path);
+                        pill.AddArc(px, py, ph, ph, 90, 180);
+                        pill.AddArc(px + pw - ph, py, ph, ph, 270, 180);
+                        pill.CloseFigure();
+                        g.FillPath(fill, pill);
+                        g.DrawPath(edge, pill);
+                        g.DrawString(_label, font, System.Drawing.Brushes.White, px + padX, py + padY, System.Drawing.StringFormat.GenericTypographic);
+                    }
+                    var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
+                    IntPtr screen = Native.GetDC(IntPtr.Zero);
+                    try { _memDc = CreateCompatibleDC(screen); }
+                    finally { Native.ReleaseDC(IntPtr.Zero, screen); }
+                    IntPtr bits;
+                    _dib = CreateDIBSection(_memDc, ref bi, 0, out bits, IntPtr.Zero, 0);
+                    if (_dib == IntPtr.Zero || bits == IntPtr.Zero) { FreeBitmap(); return; }
+                    _oldBmp = SelectObject(_memDc, _dib);
+                    var data = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+                    try
+                    {
+                        var row = new byte[w * 4];
+                        for (int y = 0; y < h; y++)
+                        {
+                            Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, row.Length);
+                            Marshal.Copy(row, 0, IntPtr.Add(bits, y * w * 4), row.Length);
+                        }
+                    }
+                    finally { bmp.UnlockBits(data); }
+                    _w = w;
+                    _h = h;
+                    _hot = (int)Math.Round(m);
+                    _dpi = dpi;
+                }
+            }
         }
     }
 

@@ -5,6 +5,7 @@ Fast computer use on Windows for AI agents. It is an MCP server that lets Claude
 - **Desktop apps** through Windows UI Automation: agents act on named controls (buttons, menus, text boxes), not guessed pixel positions. Each action reports whether the window changed.
 - **Web pages** in its own signed-out Edge or Chrome profile over the DevTools protocol. It never touches your personal browser profile.
 - **Your focus stays yours.** Windows open behind yours, and if an app grabs the foreground the tool hands it back to the window you were using.
+- **Several agents at once.** Each agent acts only on the windows it opened (your own windows need `allow_user_window`, and another agent's are always refused). Agents take turns on the real mouse for the few apps that need it, and each draws its own labelled cursor (A1, A2, ...) where it acts.
 - **No API cost and no cloud.** Everything runs on your PC. No packages to install: Node.js plus a compiler that ships with Windows.
 
 ## How fast
@@ -90,14 +91,19 @@ Then ask your agent something like "Open Calculator and work out 7 x 6" or "Open
 | `web_eval` | Runs a JavaScript expression in the page. |
 | `run_batch` | Chains several of the calls above in one request, piping results (`$0.hwnd`). |
 
+## Which monitor
+
+By default no monitor is assumed: windows open where Windows puts them, still behind yours. To keep agent windows on a spare screen, pass `monitor` to `win_open` or `web_open`, using a device name from `win_list` (such as `"DISPLAY2"`) or `"primary"`. When several agents share a monitor, each gets its own band of it.
+
+Put your preference in your agent's own instructions (for example `AGENTS.md`, `CLAUDE.md` or a skill): "Open windows with `monitor: 'DISPLAY2'`."
+
 ## Settings (all optional)
 
 Put them in `%USERPROFILE%\.fastwincua\config.json`, or set the matching environment variable.
 
 ```json
 {
-  "agent_display": "DISPLAY2",
-  "park_frame": { "x": -1100, "y": 0, "width": 1050, "height": 1500 },
+  "park_slots": 2,
   "upload_dirs": ["D:\\Shared"],
   "privacy_block": ["my-private-project"]
 }
@@ -105,8 +111,8 @@ Put them in `%USERPROFILE%\.fastwincua\config.json`, or set the matching environ
 
 | Setting | Env variable | What it does |
 |---|---|---|
-| `agent_display` | `FASTWINCUA_AGENT_DISPLAY` | A spare monitor for agent windows, by device name (`win_list` shows them). Default: none, so windows open where Windows puts them. |
-| `park_frame` | `FASTWINCUA_PARK_FRAME` (`x,y,w,h`) | The exact rectangle agent windows are moved to. |
+| `park_slots` | `FASTWINCUA_PARK_SLOTS` | How many bands a `monitor` is split into, one per agent (default 2). |
+| `cursor_overlay` | `FASTWINCUA_CURSOR_OVERLAY` | Show each agent's labelled cursor (default `true`). |
 | `upload_dirs` | `FASTWINCUA_UPLOAD_DIRS` (`;`-separated) | Extra folders the agent may upload files from. Downloads, Documents, Desktop, Pictures, Videos, Music and temp are allowed by default; key, password, credential and browser-data files are always refused. |
 | `privacy_block` | `FASTWINCUA_PRIVACY_BLOCK` (`;`-separated) | Your own private words (project or folder names). Only used by the optional Jev page triage: content containing them is never sent. |
 | | `CUA_EDGE_EXE` | Path to the browser if Edge or Chrome is not in the standard place. |
@@ -130,7 +136,7 @@ Its optional `use_jev` page triage calls the paid TypeSafe Jev API and is off un
 ```powershell
 node scripts\verify-proxy.mjs          # no GUI: schemas, privacy rules, worker self-test
 node scripts\live-smoke.mjs            # opens real windows (Notepad, Calculator, a browser)
-node tests\live-gapfix-native.mjs      # effect checks, hung apps, refusals, single-screen mode
+node tests\live-gapfix-native.mjs      # effect checks, hung apps, refusals, monitor placement
 ```
 
 The live tests open windows on your screen, so run them when you are not using the PC.

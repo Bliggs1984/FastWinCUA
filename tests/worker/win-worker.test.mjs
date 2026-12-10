@@ -23,10 +23,11 @@ async function run(name, fn) {
 }
 
 const w = new WinWorker({ exe: EXE });
-// A read-only call that reliably takes tens of ms (a UIA tree read of some existing window), used so a
-// 0 ms timer on the call queued behind it always fires first.
+// A read-only call that reliably takes ~300 ms, used so a 0 ms timer on the call queued behind it always fires
+// first. A tree read alone was not reliable: on some desktops every window reads in ~1 ms and loses the race.
+// wait_for on a query no window matches sends no input and runs to its timeout.
 let slowHwnd = null;
-const slowRead = (t) => w.call("get_tree", { hwnd: slowHwnd, max_elements: 400 }, t);
+const slowRead = (t) => w.call("act", { hwnd: slowHwnd, action: "wait_for", query: "fwc-never-matches-7f3a", timeout_ms: 300 }, t);
 await run("lazy start + build stamp", async () => {
   assert.equal(w.proc, null, "no process before the first call");
   const fg = await w.foreground();
@@ -36,7 +37,15 @@ await run("lazy start + build stamp", async () => {
   assert.ok(w.has("foreground") && w.has("act.click_bg"), "capabilities missing");
   assert.equal(w.starts, 1);
   const wl = await w.call("list_windows", {}, 5000);
-  slowHwnd = (wl.windows || []).map((x) => x.hwnd).find(Boolean);
+  // The first listed window can read in ~1 ms (depends on the desktop), which loses the race. Time a few and
+  // keep the slowest.
+  let best = -1;
+  for (const h of (wl.windows || []).map((x) => x.hwnd).filter(Boolean).slice(0, 12)) {
+    const t0 = performance.now();
+    try { await w.call("get_tree", { hwnd: h, max_elements: 400 }, 5000); } catch { continue; }
+    const ms = performance.now() - t0;
+    if (ms > best) { best = ms; slowHwnd = h; }
+  }
   assert.ok(slowHwnd, "no window to read");
 });
 

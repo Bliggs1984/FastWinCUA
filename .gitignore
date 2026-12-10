@@ -1,5 +1,8 @@
 logs/
 .fastwincua-profile/
+.checkpoints/
+# The worker exe is built from native/fastwincua-win.cs (native/build.ps1). A copy that was committed before this
+# rule stays tracked; .gitignore does not untrack it.
 native/fastwincua-win.exe
 native/*.old*.exe
 native/*.new.exe

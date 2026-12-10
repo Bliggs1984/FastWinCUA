@@ -125,6 +125,17 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
     }).allowed,
     true
   );
+  // The user's own private words (FASTWINCUA_PRIVACY_BLOCK / config privacy_block) block origin and payload.
+  const { spawnSync } = await import("node:child_process");
+  const jevUrl = pathToFileURL(path.resolve(__dirname, "..", "lib", "reflex-jev.mjs")).href;
+  const probe = `const { checkPrivacyBlocklist: c } = await import(${JSON.stringify(jevUrl)});
+    const u = "https://example.com/";
+    console.log(JSON.stringify([c({ url: u, title: "MyProj board" }).allowed, c({ url: u, payloadText: "notes on myproj" }).allowed, c({ url: u, payloadText: "plain" }).allowed]));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
+    encoding: "utf8", windowsHide: true,
+    env: { ...process.env, FASTWINCUA_PRIVACY_BLOCK: "myproj; other.word", USERPROFILE: path.join(os.tmpdir(), "fwc-no-config") },
+  });
+  assert.equal(r.stdout.trim(), "[false,false,true]", `privacy_block env words not enforced: ${r.stdout}${r.stderr}`);
 }
 
 // 3. Unit test: <1ms local triage & ranking.
@@ -213,6 +224,20 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   assert.deepEqual(collectTiming("run_batch", { ok: true, results: [{ tool: "win_open", result: { ok: true } }, { tool: "win_act", result: act }] }),
     [{ call: 1, tool: "win_act", steps: [{ a: "invoke", rt: 3 }] }]);
   assert.equal(collectTiming("run_batch", { ok: true, results: [] }), undefined);
+
+  // Swarm plan step 2: every worker call binds the checked hwnd + expect_pid AFTER the step, so a hostile step
+  // field cannot retarget it; only the two waits skip the scope check.
+  const { winStepCall, isMutatingStep } = fwc;
+  const hostile = { hwnd: 999, expect_pid: 1, x: 5, y: 6 };
+  assert.deepEqual(winStepCall({ action: "click_bg", ...hostile }, 100, 77, true),
+    ["act", { action: "click_bg", hwnd: 100, expect_pid: 77, x: 5, y: 6, verify: true }]);
+  assert.deepEqual(winStepCall({ action: "set_frame", ...hostile, width: 800 }, 100, 77, true),
+    ["set_frame", { action: "set_frame", hwnd: 100, expect_pid: 77, x: 5, y: 6, width: 800 }]);
+  assert.deepEqual(winStepCall({ action: "close", ...hostile }, 100, 77, true), ["close_window", { hwnd: 100, expect_pid: 77 }]);
+  assert.equal(JSON.parse(JSON.stringify(winStepCall({ action: "wait_for", expect_pid: 1 }, 100, undefined, true)[1])).expect_pid, undefined,
+    "a step's own expect_pid never survives");
+  assert.equal(winStepCall({ action: "invoke", verify: false }, 100, 77, true)[1].verify, false);
+  assert.deepEqual(["invoke", "close", "set_frame", "wait_for", "WAIT_STABLE"].map((a) => isMutatingStep({ action: a })), [true, true, true, false, false]);
 }
 
 // 3b2. Worker effect rules on synthetic frames (plan step 5a): large change at once, small change must settle,
@@ -232,6 +257,13 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   const { spawnSync } = await import("node:child_process");
   const r = spawnSync(process.execPath, [path.resolve(__dirname, "..", "tests", "worker", "win-worker.test.mjs")], { encoding: "utf8", windowsHide: true, timeout: 60000 });
   assert.equal(r.status, 0, `win-worker.test.mjs failed: ${r.stdout}${r.stderr}`);
+}
+
+// 3b4. win_open launch ownership against a fake worker + fake clock (refactor plan 2026-12-10 step 1).
+{
+  const { spawnSync } = await import("node:child_process");
+  const r = spawnSync(process.execPath, [path.resolve(__dirname, "..", "tests", "worker", "win-open.test.mjs")], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  assert.equal(r.status, 0, `win-open.test.mjs failed: ${r.stdout}${r.stderr}`);
 }
 
 // 3c. Worker contract (no windows touched): every reply carries the worker's own `_t.worker` stamp.
@@ -292,12 +324,170 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   assert.equal(ping.source_hash, want, `stale worker exe: built from ${ping.source_hash}, source is ${want} (run native/build.ps1)`);
   assert.ok(Array.isArray(ping.capabilities) && ping.capabilities.includes("ping") && ping.capabilities.includes("act"), "ping lacks capabilities");
   globalThis.__workerCaps = ping.capabilities;
+  // Swarm plan step 1: a worker started without --agent (proxy, benches, helpers) claims no label.
+  assert.equal(ping.agent, null, "a worker without --agent must not claim an agent label");
   // Process snapshot + creation time share one FILETIME clock (ms since 1601).
   const snap = replies.get(8);
   assert.ok(Array.isArray(snap.pids) && snap.pids.includes(child.pid), "process_snapshot must include the worker itself");
   const info = replies.get(9);
   assert.equal(info.exists, true);
   assert.ok(info.created_ft_ms <= snap.now_ft_ms, "worker created before its own snapshot");
+}
+
+// 3c2. Agent identity (swarm plan step 1): --agent workers claim distinct labels by named mutex, the wanted label
+// (FASTWINCUA_AGENT) when free, and a label stops being live when its worker exits. No windows touched.
+{
+  const exe = path.resolve(__dirname, "..", "native", "fastwincua-win.exe");
+  const startWorker = (args, env = {}) => {
+    const child = spawn(exe, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, env: { ...process.env, ...env } });
+    const pend = new Map();
+    let seq = 0;
+    createInterface({ input: child.stdout }).on("line", (l) => { const m = JSON.parse(l); pend.get(m.id)?.(m.result); });
+    const call = (cmd, params = {}) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`agent worker ${cmd}: no reply`)), 5000);
+      pend.set(++seq, (r) => { clearTimeout(t); resolve(r); });
+      child.stdin.write(JSON.stringify({ id: seq, cmd, params }) + "\n");
+    });
+    return { child, call };
+  };
+  // Swarm plan step 4: the label picks this agent's slot of a per-call `monitor` (lib/agent-display.mjs monitorSlice).
+  // No monitor/frame is configured anywhere: the old agent_display / park_frame env vars reach nothing.
+  const ad = await import(pathToFileURL(path.resolve(__dirname, "..", "lib", "agent-display.mjs")).href);
+  const oldEnv = { FASTWINCUA_AGENT_DISPLAY: "DISPLAY2", FASTWINCUA_PARK_FRAME: "-1280,0,1050,1500" };
+  const a = startWorker(["--agent"], { FASTWINCUA_AGENT: "A97", ...oldEnv });
+  const b = startWorker(["--agent"], { FASTWINCUA_AGENT: "A97" });
+  const c = startWorker([], oldEnv);
+  const pa = await a.call("ping");
+  const pb = await b.call("ping");
+  const pc = await c.call("ping");
+  const lc = await c.call("list_windows", { app: "\u0000none", include_monitors: true });
+  c.child.stdin.end();
+  const la = pa.agent;
+  const lb = pb.agent;
+  assert.equal(la, "A97", "the wanted label is claimed when free");
+  assert.ok(/^A\d+$/.test(lb) && lb !== la, `a taken wanted label falls back to a free one (got ${lb})`);
+  assert.deepEqual([pa.park, pc.agent], [undefined, null], "the worker reports no park frame (none is configured)");
+  assert.ok(lc.ok && Array.isArray(lc.monitors) && lc.monitors.length > 0 && lc.agent_display === undefined && lc.monitors.every((m) => m.agent === undefined),
+    "list_windows monitors carry no configured agent monitor");
+  {
+    const savedOld = Object.fromEntries(Object.keys(oldEnv).map((k) => [k, process.env[k]]));
+    try {
+      Object.assign(process.env, oldEnv);
+      const cfg = ad.loadAgentDisplay({ reload: true });
+      assert.deepEqual([cfg.device, cfg.frame, Object.keys(ad.agentDisplayEnv())], [undefined, undefined, ["FASTWINCUA_CURSOR_OVERLAY"]], "agent_display / park_frame are ignored");
+    } finally {
+      for (const [k, v] of Object.entries(savedOld)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      ad.loadAgentDisplay({ reload: true });
+    }
+  }
+  // Slot math on a requested monitor's work area: labelled agents by (n-1) % slots, no label -> the last band.
+  const work = { x: -1280, y: 0, width: 1050, height: 1500 };
+  const mons = [
+    { device: "DISPLAY1", primary: true, work_area: { x: 0, y: 0, width: 1920, height: 1040 } },
+    { device: "DISPLAY2", primary: false, work_area: work },
+  ];
+  const top = { x: -1280, y: 0, width: 1050, height: 750 }, bottom = { x: -1280, y: 750, width: 1050, height: 750 };
+  const sl = (label, park_slots = 2, name = "DISPLAY2") => ad.monitorSlice(mons, name, { label, park_slots });
+  assert.deepEqual([sl("A97").frame, sl("A2").frame, sl(null).frame], [top, bottom, bottom], "A97 -> top, A2 -> bottom, no label -> last band");
+  assert.deepEqual([sl("A1", 2, "\\\\.\\display2").device, sl("A1", 1, "primary").frame], ["DISPLAY2", mons[0].work_area], "device names normalise; 'primary' works");
+  const unknown = sl("A1", 2, "DISPLAY9");
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, "unknown_monitor");
+  assert.match(unknown.error, /'DISPLAY9' is not connected\. Monitors: DISPLAY1 \(primary\), DISPLAY2/);
+  assert.deepEqual([1, 2, 3, 4].map((n) => ad.parkSlotOf(`A${n}`, 3)), [0, 1, 2, 0], "A{n} -> (n-1) % slots");
+  assert.deepEqual(ad.sliceFrame({ x: 0, y: 0, width: 500, height: 1001 }, 1, 2), { x: 0, y: 500, width: 500, height: 501 }, "last band takes the remainder");
+  assert.equal(ad.effectiveSlots(work, 8), 7, "bands are at least 200 px tall");
+  const p3 = sl("A3");
+  assert.deepEqual([p3.slot, p3.frame.y, p3.shared, sl("A2").shared, ad.parkSlotSharedWarning(sl("A2"))], [0, 0, true, false, null], "A3 of 2 shares slot 1");
+  assert.match(ad.parkSlotSharedWarning(p3), /^park_slot_shared: agent A3 shares park slot 1 of 2/);
+  assert.deepEqual([sl("A3", 1).frame, sl("A3", 1).shared], [work, false], "park_slots 1 = the whole work area");
+  assert.deepEqual([ad.pickTestMonitor(mons), ad.pickTestMonitor([mons[0]])], ["DISPLAY2", "primary"]);
+  // Swarm plan step 5: cursor_overlay config (env wins over the file; default on) reaches the worker env.
+  assert.deepEqual([ad.parseCursorOverlay(undefined, undefined), ad.parseCursorOverlay(undefined, false), ad.parseCursorOverlay("0", true),
+    ad.parseCursorOverlay("off", undefined), ad.parseCursorOverlay("1", false), ad.parseCursorOverlay("", false)], [true, false, false, false, true, false]);
+  {
+    const savedOv = process.env.FASTWINCUA_CURSOR_OVERLAY;
+    try {
+      process.env.FASTWINCUA_CURSOR_OVERLAY = "false";
+      ad.loadAgentDisplay({ reload: true });
+      assert.equal(ad.agentDisplayEnv().FASTWINCUA_CURSOR_OVERLAY, "0", "cursor_overlay off is passed to the worker");
+    } finally {
+      if (savedOv === undefined) delete process.env.FASTWINCUA_CURSOR_OVERLAY; else process.env.FASTWINCUA_CURSOR_OVERLAY = savedOv;
+      ad.loadAgentDisplay({ reload: true });
+    }
+  }
+  // Web overlay point math: window position + viewport offset + viewport point -> screen px.
+  {
+    const cc = await import(pathToFileURL(path.resolve(__dirname, "..", "native", "cdp-client.mjs")).href);
+    const g = cc.overlayGeom({ sx: -1280, sy: 750, ow: 1050, oh: 750, iw: 1050, ih: 662 });
+    assert.deepEqual(g, { left: -1280, top: 750, offX: 0, offY: 88, zoom: 1 });
+    assert.deepEqual(cc.webScreenPoint(g, 100.4, 20.6), { x: -1180, y: 859 }, "viewport point -> screen");
+    const framed = cc.overlayGeom({ sx: 10, sy: 20, ow: 816, oh: 600, iw: 800, ih: 500 });
+    assert.deepEqual(cc.webScreenPoint(framed, 0, 0), { x: 18, y: 112 }, "side frame splits evenly; bottom frame matches it");
+    assert.equal(cc.overlayGeom({ sx: 0 }), null, "incomplete geometry -> no point");
+    assert.equal(cc.webScreenPoint(g, NaN, 1), null);
+  }
+  assert.deepEqual((await b.call("scope", { labels: ["A97", lb, "A98", "bogus"] })).live, ["A97", lb], "liveness = mutex exists");
+  a.child.stdin.end();
+  await new Promise((r) => a.child.once("exit", r));
+  assert.deepEqual((await b.call("scope", { labels: ["A97"] })).live, [], "an exited agent's label is not live");
+  b.child.stdin.end();
+}
+
+// 3c3. Agent registry (lib/agent-registry.mjs): temp-then-rename writes, readers ignore dead records and never
+// delete them, an unreadable record of a live label fails closed. Private temp dir.
+{
+  const reg = await import(pathToFileURL(path.resolve(__dirname, "..", "lib", "agent-registry.mjs")).href);
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fwc-agents-"));
+  try {
+    const owned = new Map([[111, 7], [222, 8]]);
+    assert.equal(reg.writeRecord({ dir, label: "A1", ownedHwnds: owned }), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "A1.json"), "utf8")),
+      { label: "A1", color: reg.agentColor("A1"), windows: [{ hwnd: 111, pid: 7 }, { hwnd: 222, pid: 8 }] });
+    assert.deepEqual(fs.readdirSync(dir), ["A1.json"], "no temp file left behind");
+    assert.equal(reg.agentColor("A7"), reg.agentColor("A1"), "6-colour cycle by label number");
+    assert.equal(reg.writeRecord({ dir, label: "bogus", ownedHwnds: owned }), false);
+    reg.writeRecord({ dir, label: "A2", ownedHwnds: new Map([[333, 9]]) });
+    fs.writeFileSync(path.join(dir, "A3.json"), "{not json");
+    const recs = reg.readRecords({ dir, exclude: "A2" });
+    assert.deepEqual(recs.map((r) => [r.label, Boolean(r.unreadable)]).sort(), [["A1", false], ["A3", true]], "self excluded, unreadable flagged");
+    // A1 live: owns 111 (pid must match when known). A1 dead: ignored, file kept. A3 live + unreadable: fails closed.
+    assert.equal(reg.agentOwning(111, 7, recs, new Set(["A1"])), "A1");
+    assert.equal(reg.agentOwning(111, 99, recs, new Set(["A1"])), null, "recycled hwnd (other pid) is not that agent's");
+    assert.equal(reg.agentOwning(111, 7, recs, new Set()), null, "dead record ignored");
+    assert.ok(fs.existsSync(path.join(dir, "A1.json")), "readers never delete a record");
+    assert.equal(reg.agentOwning(555, 5, recs, new Set(["A3"])), "A3", "unreadable live record fails closed");
+    // Scope precedence (swarm plan step 2). Ours: 10 (pid 7). Agent A1 (live): 111/222. Unreadable A3 (dead here).
+    const mine = new Map([[10, 7]]);
+    const live = new Set(["A1"]);
+    const decide = (info, allowUserWindow = false, o = {}) => {
+      const d = reg.scopeDecision({ info: { exists: true, root: info.hwnd, root_pid: info.pid, ...info }, ownedHwnds: o.owned || mine, records: recs, live: o.live || live, allowUserWindow });
+      return [d.allowed, d.code || d.verdict, d.agent || null];
+    };
+    assert.deepEqual(decide({ hwnd: 10, pid: 7 }), [true, "self", null], "self");
+    assert.deepEqual(decide({ hwnd: 12, pid: 7, root: 10, root_pid: 7 }), [true, "dialog", null], "dialog of self");
+    assert.equal(reg.scopeDecision({ info: { exists: true, hwnd: 12, pid: 7, root: 10, root_pid: 7 }, ownedHwnds: mine, records: recs, live }).register, true, "dialog gets registered");
+    assert.deepEqual(decide({ hwnd: 13, pid: 7 }), [false, "not_owned", null], "same pid, not ours (Win11 Notepad) = user window");
+    assert.deepEqual(decide({ hwnd: 111, pid: 7 }), [false, "owned_by_agent", "A1"], "other live agent");
+    assert.deepEqual(decide({ hwnd: 111, pid: 7 }, true), [false, "owned_by_agent", "A1"], "allow_user_window does not override another agent");
+    assert.deepEqual(decide({ hwnd: 112, pid: 7, root: 111, root_pid: 7 }), [false, "owned_by_agent", "A1"], "dialog of another agent's window");
+    assert.deepEqual(decide({ hwnd: 111, pid: 7 }, false, { live: new Set() }), [false, "not_owned", null], "dead agent's window = user window");
+    assert.deepEqual(decide({ hwnd: 500, pid: 50 }), [false, "not_owned", null], "user window");
+    assert.deepEqual(decide({ hwnd: 500, pid: 50 }, true), [true, "user", null], "user window with allow_user_window");
+    // A window win_open(reuse_existing) returned: never registered as ours, so it is the user's window.
+    assert.deepEqual(decide({ hwnd: 300, pid: 50 }, false, { owned: new Map([[10, 7]]) }), [false, "not_owned", null], "reused user window needs allow_user_window");
+    assert.deepEqual(decide({ hwnd: 500, pid: 50 }, true, { live: new Set(["A1", "A3"]) }), [false, "owned_by_agent", "A3"], "unreadable live record fails closed");
+    assert.deepEqual(reg.scopeDecision({ info: { exists: false, hwnd: 10, pid: 0 }, ownedHwnds: mine, records: recs, live }).code, "window_gone");
+    assert.equal(reg.scopeRefusal({ code: "not_owned" }, 5).next.includes("allow_user_window:true"), true);
+    // Ownership changes rewrite the record (only on a real change).
+    let writes = 0;
+    const ow = new reg.OwnedWindows(() => writes++);
+    ow.set(1, 10); ow.set(1, 10); ow.set(1, 11); ow.delete(2); ow.delete(1);
+    assert.equal(writes, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // 3d. Launch ownership (lib/launch-pick.mjs): pure table tests of the reducer, the proofs and the late binder.
@@ -464,26 +654,26 @@ const cuaExe = process.env.CUA_DRIVER_EXE ||
 const haveA = fs.existsSync(cuaExe);
 let compactA = { tools: [] }, fullA = { tools: [] }, sumA = 0, maxA = 0, maxToolA = "";
 if (haveA) {
-compactA = await probeMcpServer(proxyPath, { CUA_PROXY_PROFILE: "compact" });
-const byNameA = new Map(compactA.tools.map((t) => [t.name, t]));
-for (const tool of compactA.tools) {
-  assert.equal(tool.outputSchema, undefined, `outputSchema should be stripped in compact mode: ${tool.name}`);
-  const b = measureTool(tool);
-  sumA += b;
-  if (b > maxA) { maxA = b; maxToolA = tool.name; }
-}
-assert.ok(sumA <= TOTAL_BUDGET_BYTES, `Track A compact bytes ${sumA} > ${TOTAL_BUDGET_BYTES}`);
-for (const req of [
-  "fast_web_open", "fast_app_open", "fast_reflex", "run_script", "run_steps",
-  "get_window_state", "get_browser_state", "browser_prepare", "launch_app",
-  "set_window_frame", "list_windows", "click", "type_text", "page", "verify_state",
-]) {
-  assert.ok(byNameA.has(req), `Track A missing core tool: ${req}`);
-}
-assert.ok(compactA.initRes?.instructions?.includes("Window placement:")); // config-independent (no monitor assumed)
-assert.ok(compactA.initRes?.instructions?.includes("fast_app_open"));
-fullA = await probeMcpServer(proxyPath, { CUA_PROXY_PROFILE: "full" });
-assert.ok(fullA.tools.length >= 66, `Track A full profile expected >=66 tools, got ${fullA.tools.length}`);
+  compactA = await probeMcpServer(proxyPath, { CUA_PROXY_PROFILE: "compact" });
+  const byNameA = new Map(compactA.tools.map((t) => [t.name, t]));
+  for (const tool of compactA.tools) {
+    assert.equal(tool.outputSchema, undefined, `outputSchema should be stripped in compact mode: ${tool.name}`);
+    const b = measureTool(tool);
+    sumA += b;
+    if (b > maxA) { maxA = b; maxToolA = tool.name; }
+  }
+  assert.ok(sumA <= TOTAL_BUDGET_BYTES, `Track A compact bytes ${sumA} > ${TOTAL_BUDGET_BYTES}`);
+  for (const req of [
+    "fast_web_open", "fast_app_open", "fast_reflex", "run_script", "run_steps",
+    "get_window_state", "get_browser_state", "browser_prepare", "launch_app",
+    "set_window_frame", "list_windows", "click", "type_text", "page", "verify_state",
+  ]) {
+    assert.ok(byNameA.has(req), `Track A missing core tool: ${req}`);
+  }
+  assert.ok(compactA.initRes?.instructions?.includes("Window placement: windows open where Windows places them")); // no monitor assumed
+  assert.ok(compactA.initRes?.instructions?.includes("fast_app_open"));
+  fullA = await probeMcpServer(proxyPath, { CUA_PROXY_PROFILE: "full" });
+  assert.ok(fullA.tools.length >= 66, `Track A full profile expected >=66 tools, got ${fullA.tools.length}`);
 }
 
 // 5. Live probe Track B: FastWinCUA native engine.
@@ -510,6 +700,72 @@ for (const req of ["win_list", "win_open", "win_tree", "win_act", "win_screensho
   const missingWeb = webEnum.filter((a) => !STEP_METHODS[a]);
   const extraWeb = Object.keys(STEP_METHODS).filter((a) => !webEnum.includes(a));
   assert.deepEqual([missingWeb, extraWeb], [[], []], `web_act parity: no method for [${missingWeb}], not in schema [${extraWeb}]`);
+}
+
+// Swarm plan step 3: with another agent's burst target in front, the cdp focus guard stores the worker's
+// baseline_hwnd as the user's window (userFg), never the raw foreground, from one foreground read.
+{
+  const { IsolatedBrowser } = await import(pathToFileURL(path.resolve(__dirname, "..", "native", "cdp-client.mjs")).href);
+  const OTHER_TARGET = 0xa1, USER = 0xb2, OLD = 0xc3;
+  let fgReads = 0;
+  const b = new IsolatedBrowser({
+    winWorkerCall: async (cmd) => {
+      if (cmd === "foreground") { fgReads++; return { ok: true, hwnd: OTHER_TARGET, baseline_hwnd: USER, idle_ms: 5000 }; }
+      if (cmd === "list_windows") return { ok: true, windows: [{ hwnd: 0x99 }] }; // the browser's own windows
+      return { ok: false };
+    },
+  });
+  b._browserProcPid = { port: b.port, pid: 4242 };
+  assert.equal(await b.guardFocus(), false);
+  assert.equal(b.userFg, USER, "guardFocus (no prev) must store baseline_hwnd");
+  b.userFg = OLD;
+  assert.equal(await b.guardFocus(), false);
+  assert.equal(b.userFg, USER, "guardFocus (adopt branch) must store baseline_hwnd, not the raw foreground");
+  assert.equal(fgReads, 2, "one foreground read per guardFocus");
+  assert.equal(await b.baselineHwnd(), USER);
+}
+
+// Page-side code runs inside the browser (stringified), so a Node-side name there only fails at runtime
+// (refactor plan 2026-12-10 step 3). cdp-page.mjs: no imports, no Node-only names, and only the expected
+// top-level bindings; no serialized page function mentions the Node-side cache/builder.
+{
+  const pagePath = path.resolve(__dirname, "..", "native", "cdp-page.mjs");
+  const checkPageSource = (src) => {
+    const problems = [];
+    if (/^\s*import\b/m.test(src)) problems.push("has an import");
+    for (const g of ["process", "Buffer", "require", "__dirname", "import.meta"]) {
+      if (new RegExp(`(^|[^.\\w])${g.replace(".", "\\.")}\\b`).test(src.replace(/^\s*\/\/.*$/gm, ""))) problems.push(`uses ${g}`);
+    }
+    const allowed = /^(page[A-Z]\w*|pageHelpers|HELPERS_SRC|pageFnSrc|pageExpr)$/;
+    for (const m of src.matchAll(/^(?:export )?(?:async function|function|const|let|var|class) (\w+)/gm)) {
+      if (!allowed.test(m[1])) problems.push(`top-level ${m[1]}`);
+    }
+    return problems;
+  };
+  assert.deepEqual(checkPageSource(fs.readFileSync(pagePath, "utf8")), [], "cdp-page.mjs guard");
+  // Negative tests: the guard must catch a Node global and a stray helper binding.
+  assert.ok(checkPageSource("function pageX() { return process.env.X; }").length > 0, "guard misses process");
+  assert.ok(checkPageSource('import fs from "node:fs";\nfunction pageX() {}').length > 0, "guard misses an import");
+  assert.ok(checkPageSource("const clamp = (v) => v;\nfunction pageX() { return clamp(1); }").length > 0, "guard misses a stray helper");
+  const page = await import(pathToFileURL(pagePath).href);
+  for (const [name, fn] of Object.entries(page)) {
+    if (typeof fn !== "function" || name === "pageExpr") continue;
+    assert.ok(!/\bpageFnSrc\b|\bpageExpr\b/.test(fn.toString()), `${name} mentions the Node-side page cache`);
+  }
+  assert.ok(!/\bpageFnSrc\b|\bpageExpr\b/.test(page.HELPERS_SRC), "HELPERS_SRC mentions the Node-side page cache");
+
+  // parseKeyChord tables (cdp-keys.mjs).
+  const { parseKeyChord, isClipboardChord, MOD_CTRL, MOD_SHIFT, MOD_ALT } = await import(pathToFileURL(path.resolve(__dirname, "..", "native", "cdp-keys.mjs")).href);
+  const enter = parseKeyChord("Enter");
+  assert.ok(!enter.error && enter.mods === 0 && enter.k.key === "Enter", "parseKeyChord Enter");
+  const ctrlA = parseKeyChord("Ctrl+A");
+  assert.ok(!ctrlA.error && ctrlA.mods === MOD_CTRL && ctrlA.lower === "a", "parseKeyChord Ctrl+A");
+  const csT = parseKeyChord("ctrl+shift+t");
+  assert.ok(!csT.error && csT.mods === (MOD_CTRL | MOD_SHIFT), "parseKeyChord ctrl+shift+t");
+  assert.ok(parseKeyChord("Ctrl+NoSuchKey").error, "parseKeyChord unknown key");
+  assert.equal(isClipboardChord(parseKeyChord("Ctrl+V")), true, "Ctrl+V is a clipboard chord");
+  assert.equal(isClipboardChord(parseKeyChord("Ctrl+Alt+V")), false, "Ctrl+Alt+V is not");
+  assert.equal(MOD_ALT, 1);
 }
 
 // Verify combined Track A + Track B stay safely under Antigravity's ~55 KB aggregate cap!

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // LIVE test for the native gap fixes (effect evidence, hung apps + wait_stable, useful refusals + raise,
-// set_frame read-back, screenshot-coordinate guard, agent-display setting). Opens real windows, so run it by
-// hand only. On a machine with an agent display configured (%USERPROFILE%\.fastwincua\config.json) the test
-// windows go there; the single-screen check runs a second server with FASTWINCUA_AGENT_DISPLAY=none and
-// never uses real-mouse burst input. Closes everything it opens. Window positions are this PC's left-monitor
-// coordinates (x<0); on another layout, edit them first.
+// set_frame read-back, screenshot-coordinate guard, per-call monitor placement). Opens real windows, so run it by
+// hand only. Notepad windows are opened with win_open `monitor` = the first non-primary monitor (else primary);
+// the no-monitor check opens one without it and confirms nothing is moved (no real-mouse burst input there).
+// Closes everything it opens. Window positions are this PC's left-monitor coordinates (x<0); on another layout,
+// edit them first.
 // Usage: node tests/live-gapfix-native.mjs
 
 import { spawn, spawnSync } from "node:child_process";
@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { repeatGate } from "../scripts/lib/repeat-timing.mjs";
+import { pickTestMonitor } from "../lib/agent-display.mjs";
 
 await repeatGate(import.meta.url); // --repeat N / --timing (no-op without them)
 
@@ -103,10 +104,12 @@ if (build.status !== 0) { console.error("spinner build failed", build.stdout, bu
 const S = startServer();
 const init = await S.rpc("initialize", { protocolVersion: "2024-11-05" });
 const instructions = String(init.result?.instructions || "");
+// The test monitor, passed explicitly as win_open `monitor` (no monitor is configured anywhere).
+const MON = pickTestMonitor((await S.call("win_list", {})).monitors);
 
 async function openSpinner(args = []) {
-  // park:false: the app places itself in the clear middle band of the left monitor (x=-1000, y=1200).
-  const r = await S.call("win_open", { app: "fwc-spinner", exe: SPINNER_EXE, args, reuse_existing: false, wait_ms: 8000, max_elements: 20, park: false });
+  // No monitor: the app places itself in the clear middle band of the left monitor (x=-1000, y=1200).
+  const r = await S.call("win_open", { app: "fwc-spinner", exe: SPINNER_EXE, args, reuse_existing: false, wait_ms: 8000, max_elements: 20 });
   if (r.pid) spawnedPids.add(r.pid);
   return r;
 }
@@ -136,7 +139,7 @@ async function closeNotepad(srv, hwnd) {
 async function openNotepad(srv, tag) {
   const file = path.join(TMP, `fwc-${tag}.txt`);
   fs.writeFileSync(file, "");
-  const r = await srv.call("win_open", { app: "notepad", args: [file], reuse_existing: false, max_elements: 60 });
+  const r = await srv.call("win_open", { app: "notepad", args: [file], monitor: MON, reuse_existing: false, max_elements: 60 });
   if (r.ok) cleanup.push(() => (closedNotepads.has(r.hwnd) ? true : closeNotepad(srv, r.hwnd)));
   // Notepad puts the file name in its title a moment after the window appears.
   for (let i = 0; r.ok && i < 20; i++) {
@@ -165,12 +168,12 @@ try {
   const namesOk = (wl.monitors || []).length > 0 && [...devices].every((d) => /^DISPLAY\d+$/.test(d)) &&
     (wl.monitors || []).every((m) => m.bounds && m.work_area && typeof m.scale === "number" && typeof m.primary === "boolean");
   const winMonOk = (wl.windows || []).every((w) => devices.has(w.monitor) && typeof w.responding === "boolean");
-  check("win_list monitors + real device names + responding", namesOk && winMonOk, { monitors: (wl.monitors || []).map((m) => `${m.device}${m.primary ? "*" : ""} ${m.bounds.width}x${m.bounds.height}@${m.scale}`), agent: wl.agent_display, windows: (wl.windows || []).length });
-  check("server instructions use the machine setting (no hard-coded monitor text)", /Agent windows are parked on monitor \S+/.test(instructions) || /no monitor is assumed/.test(instructions), { line: instructions.split("\n")[1] });
+  check("win_list monitors + real device names + responding", namesOk && winMonOk, { monitors: (wl.monitors || []).map((m) => `${m.device}${m.primary ? "*" : ""} ${m.bounds.width}x${m.bounds.height}@${m.scale}`), windows: (wl.windows || []).length });
+  check("server instructions: static placement line (no machine monitor)", /open where Windows places them; pass monitor:/.test(instructions) && !/DISPLAY\d/.test(instructions), { line: instructions.split("\n")[1] });
 
   // 2. Effect evidence on a real Notepad edit
   const np = await openNotepad(S, "edit");
-  check("notepad opened (parked by machine setting)", np.ok, { hwnd: np.hwnd, placement_ok: np.placement_ok, focus_changed: np.focus_changed, error: np.error });
+  check(`notepad opened in its slot on ${MON}`, np.ok && np.placement_ok === true, { hwnd: np.hwnd, placement_ok: np.placement_ok, focus_changed: np.focus_changed, error: np.error });
   if (np.ok) {
     typedChars.set(np.hwnd, 20); // "fwc effect" + 10 x "z" below
     const typed = await S.call("win_act", { hwnd: np.hwnd, steps: [{ action: "type_bg", text: "fwc effect" }], observe_diff: false });
@@ -309,29 +312,24 @@ try {
     check("hang spinner opened", false, { error: hung.error });
   }
 
-  // 9. Single-screen mode: no parking, no moves, no monitor assumptions (non-burst only)
-  const S1 = startServer({ FASTWINCUA_AGENT_DISPLAY: "none", FASTWINCUA_PARK_FRAME: "none" });
-  const init1 = await S1.rpc("initialize", { protocolVersion: "2024-11-05" });
-  const instr1 = String(init1.result?.instructions || "");
-  check("single-screen: instructions assume no monitor", /no monitor is assumed/.test(instr1) && !/parked on monitor/.test(instr1), { line: instr1.split("\n")[1] });
-  const l1 = await S1.call("win_list", {});
-  check("single-screen: worker reports no agent display", l1.ok && l1.agent_display === null && !(l1.monitors || []).some((m) => m.agent), { agent: l1.agent_display });
+  // 9. No monitor passed: no moves, no monitor assumptions (non-burst only); an unknown monitor is refused.
+  const bad = await S.call("win_open", { app: "notepad", monitor: "DISPLAY99", reuse_existing: false });
+  check("unknown monitor: refused, naming the monitors that exist", bad.ok === false && bad.code === "unknown_monitor" && /DISPLAY\d+/.test(String(bad.error).split("Monitors:")[1] || ""), { error: bad.error });
   const file1 = path.join(TMP, "fwc-single.txt");
   fs.writeFileSync(file1, "");
-  const o1 = await S1.call("win_open", { app: "notepad", args: [file1], reuse_existing: false, max_elements: 40, watch_ms: 1500 });
+  const o1 = await S.call("win_open", { app: "notepad", args: [file1], reuse_existing: false, max_elements: 40, watch_ms: 1500 });
   if (o1.ok) {
-    const b0 = ((await S1.call("win_list", { pid: o1.pid })).windows || []).find((w) => w.hwnd === o1.hwnd)?.bounds;
+    cleanup.push(() => (closedNotepads.has(o1.hwnd) ? true : closeNotepad(S, o1.hwnd)));
+    const b0 = ((await S.call("win_list", { pid: o1.pid })).windows || []).find((w) => w.hwnd === o1.hwnd)?.bounds;
     await sleep(1800); // past the launch watcher
-    const b1 = ((await S1.call("win_list", { pid: o1.pid })).windows || []).find((w) => w.hwnd === o1.hwnd)?.bounds;
-    check("single-screen: win_open does not park or move the window", o1.placement_ok === null && o1.phases_ms?.park_ms === undefined && JSON.stringify(b0) === JSON.stringify(b1),
+    const b1 = ((await S.call("win_list", { pid: o1.pid })).windows || []).find((w) => w.hwnd === o1.hwnd)?.bounds;
+    check("no monitor: win_open does not park or move the window", o1.placement_ok === null && o1.phases_ms?.park_ms === undefined && JSON.stringify(b0) === JSON.stringify(b1),
       { placement_ok: o1.placement_ok, park_ms: o1.phases_ms?.park_ms, bounds: b1, focus_changed: o1.focus_changed });
-    const sf = await S1.call("win_act", { hwnd: o1.hwnd, steps: [{ action: "set_frame" }], observe_diff: false });
-    check("single-screen: set_frame without a frame asks for explicit values", sf.ok === false && /explicit x, y, width and height/.test(sf.error || ""), { error: sf.error });
-    await closeNotepad(S1, o1.hwnd);
+    const sf = await S.call("win_act", { hwnd: o1.hwnd, steps: [{ action: "set_frame" }], observe_diff: false });
+    check("set_frame without a rect asks for explicit values", sf.ok === false && /explicit x, y, width and height/.test(sf.error || ""), { error: sf.error });
   } else {
-    check("single-screen: notepad opened", false, { error: o1.error });
+    check("no monitor: notepad opened", false, { error: o1.error });
   }
-  await S1.stop();
 } catch (e) {
   check("test run threw", false, { error: e.stack || e.message });
 } finally {
