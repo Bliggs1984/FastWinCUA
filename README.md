@@ -96,7 +96,7 @@ Then ask your agent something like "Open Calculator and work out 7 x 6" or "Open
 In apps you can only work by looking (Paint, games, canvases), `win_act` returns a small JPEG of the window in the same reply, so the agent sees what its action did without a separate `win_screenshot` call. Its next step can use coordinates from that picture with `coord_space: "screenshot"`.
 
 - **When it is sent:** a step used coordinates or a drag, a change was visible only in pixels, or a step seemed to do nothing. Apps that describe their controls well get text only. `observe_image: true` or `false` overrides this for one call.
-- **Size:** 768 px on the long side, or the size of the last `win_screenshot` of that window, so coordinates from either picture stay right while the window keeps its size (`scale_changed` warns when it did not).
+- **Size:** 768 px on the long side, or the size of the last `win_screenshot` of that window (which in turn keeps that size unless `max_dim` says otherwise), so coordinates from either picture stay right while the window keeps its size (`scale_changed` warns when it did not).
 - **Timing:** it is taken once the window stops repainting, or after about 150 ms if it never does (`still_changing: true`).
 - **Dialogs:** if a modal dialog opened, the picture shows the dialog and `dialog_hwnd` is the window to act on.
 - **`run_batch`:** back-to-back `win_act` calls on one window share one picture, from the last of them.

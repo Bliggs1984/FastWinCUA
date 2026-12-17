@@ -61,23 +61,30 @@ try {
     check(`click ${i} picked from the after picture hits the 26 px target`, hits === i && misses === 1, { target: t, hits, misses });
   }
 
-  // 2. After a win_screenshot the pictures keep that size, so coordinates from either one stay right.
+  // 2. Saving the result to a file must not change what the picture's coordinates mean.
+  r = await S.call("run_batch", { calls: [{ tool: "win_act", args: { hwnd, steps: [click({ x: 400, y: 10 })] } }, { tool: "win_screenshot", args: { hwnd, out_file: tmp + ".png" } }] });
+  const t2 = findTarget(r);
+  if (t2) await S.call("win_act", { hwnd, steps: [click(t2)] });
+  check("after a screenshot saved to a file, a click from the picture still hits", r.images === 1 && (await score(S, hwnd))[0] === 5, { target: t2 });
+  fs.rmSync(tmp + ".png", { force: true });
+
+  // 3. After a win_screenshot the pictures keep that size, so coordinates from either one stay right.
   const shot = await S.call("win_screenshot", { hwnd, max_dim: 1000 });
   const old = findTarget(shot);
   r = await S.call("win_act", { hwnd, steps: [click({ x: 500, y: 20 })] });
   check("the after picture keeps the last win_screenshot's scale", Math.abs(r.res.image?.scale - shot.res.scale) < 0.001 && r.res.image.width === shot.res.width && !r.res.image.scale_changed, { shot: shot.res.scale, after: r.res.image?.scale });
   r = await S.call("win_act", { hwnd, steps: [click(old)] });
-  check("coordinates from the older win_screenshot still hit", (await score(S, hwnd))[0] === 5, { target: old });
+  check("coordinates from the older win_screenshot still hit", (await score(S, hwnd))[0] === 6, { target: old });
 
-  // 3. A moved window refuses old coordinates and answers with a fresh picture to click from.
+  // 4. A moved window refuses old coordinates and answers with a fresh picture to click from.
   await S.call("win_act", { hwnd, steps: [{ action: "set_frame", x: o.bounds?.x ?? (await S.call("win_list", { app: "FWC Canvas" })).res.windows[0].bounds.x, y: (await S.call("win_list", { app: "FWC Canvas" })).res.windows[0].bounds.y + 30, width: 900, height: 700 }], observe_image: false });
   r = await S.call("win_act", { hwnd, steps: [click({ x: 10, y: 300 })] });
   check("stale coordinates are refused with a fresh picture", r.isError && r.images === 1 && /moved\/resized/.test(r.res.error) && Boolean(r.res.image.scale_changed), { error: r.res.error, image: r.res.image });
   const t3 = findTarget(r);
   r = await S.call("win_act", { hwnd, steps: [click(t3 || { x: 1, y: 1 })] });
-  check("a click from that fresh picture hits", (await score(S, hwnd))[0] === 6, { target: t3 });
+  check("a click from that fresh picture hits", (await score(S, hwnd))[0] === 7, { target: t3 });
 
-  // 4. On request / off / batches.
+  // 5. On request / off / batches.
   r = await S.call("win_act", { hwnd, steps: [click({ x: 300, y: 300 })], observe_image: false });
   check("observe_image:false sends none", r.images === 0 && !r.res.image);
   r = await S.call("win_act", { hwnd, steps: [{ action: "wait_stable" }], observe_image: true, observe_diff: false });
@@ -85,10 +92,8 @@ try {
   r = await S.call("run_batch", { calls: [1, 2, 3].map(() => ({ tool: "win_act", args: { hwnd, steps: [click({ x: 300, y: 300 })] } })) });
   check("run_batch sends one picture, from its last look at the window", r.res.ok && r.images === 1 && Boolean(r.res.results[2].result.image) && !r.res.results[0].result.image, { images: r.images });
 
-  r = await S.call("run_batch", { calls: [{ tool: "win_act", args: { hwnd, steps: [click({ x: 300, y: 300 })] } }, { tool: "win_screenshot", args: { hwnd, max_dim: 1000, out_file: tmp } }] });
-  check("a screenshot saved to a file does not replace the picture", r.res.ok && r.images === 1, { images: r.images });
 
-  // 5. A modal dialog is its own window: the picture shows it, and its coordinates click into it.
+  // 6. A modal dialog is its own window: the picture shows it, and its coordinates click into it.
   r = await S.call("win_act", { hwnd, steps: [{ action: "right_click_bg", x: 300, y: 300, coord_space: "screenshot" }] });
   const d = r.res.image;
   check("a modal dialog is pictured instead of its disabled parent", d?.dialog_hwnd > 0 && d.title === "FWC Canvas Dialog" && (findTarget(r)?.n || 0) > 10000, { image: d });
@@ -97,7 +102,7 @@ try {
     check("the dialog accepts coordinates from that picture", c.res.results?.[0]?.ok === true && c.res.ok, { error: c.res.error });
   }
 
-  // 6. A window that never stops repainting still answers, promptly.
+  // 7. A window that never stops repainting still answers, promptly.
   // (Closed first: win_open reuses a window this agent already has open.)
   await S.call("win_act", { hwnd, steps: [{ action: "close" }] });
   await sleep(500);

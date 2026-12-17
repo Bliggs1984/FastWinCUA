@@ -195,14 +195,14 @@ const TOOLS = [
   },
   {
     name: "win_screenshot",
-    description: "Background PNG screenshot of any window (no focus steal), for steps with `coord_space:'screenshot'`. Not needed after a win_act that returned a picture.",
+    description: "Background PNG screenshot of any window (no focus steal), for steps with `coord_space:'screenshot'`. Not needed after a win_act with a picture.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["hwnd"],
       properties: {
         hwnd: { type: "integer", description: "Target window handle" },
-        max_dim: { type: "integer", minimum: 256, maximum: 2048, description: "Max width/height px (default 1024)" },
+        max_dim: { type: "integer", minimum: 256, maximum: 2048, description: "Max side px (default: as last time, or 1024)" },
         out_file: { type: "string", description: "Optional path to save PNG instead of inline image" },
       },
     },
@@ -700,12 +700,11 @@ async function dispatchTool(name, args = {}, ctx = {}) {
           return { ok: false, error: `Invalid batch tool: ${item?.tool}`, results: out };
         }
         const resolvedArgs = resolveBatchValue(item.args || {}, out);
-        // win_act leaves its automatic after picture to the next call when that one shows the same window.
+        // win_act leaves its automatic after picture to the next call when that is a win_act that will show the window.
         const next = calls[i + 1];
-        const nextShows = next?.tool === "win_act" ? next.args?.observe_image !== false : next?.tool === "win_screenshot" && !next.args?.out_file;
+        const nextShows = next?.tool === "win_act" && wantsAfterImage({ ...next.args, results: next.args?.steps, carried: true });
         const seenNext = (hwnd) => nextShows && Number(resolveBatchValue(next.args?.hwnd, out)) === hwnd;
         const r = await dispatchTool(item.tool, resolvedArgs, { ...ctx, carriedImages, seenNext });
-        if (item.tool === "win_screenshot" && r?.ok) carriedImages.delete(Number(resolvedArgs.hwnd));
         out.push({ tool: item.tool, result: r });
         if (r?.ok === false) {
           return { ok: false, error: r.error || `${item.tool} failed`, elapsed_ms: Math.round(performance.now() - t0), results: out };

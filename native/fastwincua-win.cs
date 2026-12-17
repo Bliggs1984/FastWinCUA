@@ -2430,16 +2430,16 @@ namespace FastWinCua
                 IntPtr root = exists ? Native.GetAncestor(hwnd, Native.GA_ROOTOWNER) : IntPtr.Zero;
                 if (root == IntPtr.Zero) root = hwnd;
                 // GA_ROOTOWNER stops at a dialog without WS_POPUP (every Windows Forms one), so also list the owner links,
-                // nearest first, and only while they stay in the window's own process.
-                uint pid = exists ? Native.ResolvedWindowPid(hwnd) : 0;
+                // nearest first.
                 var owners = new List<object>();
                 for (IntPtr o = exists ? Native.GetWindow(hwnd, 4 /* GW_OWNER */) : IntPtr.Zero;
-                    o != IntPtr.Zero && owners.Count < 16 && Native.ResolvedWindowPid(o) == pid; o = Native.GetWindow(o, 4))
-                    owners.Add(o.ToInt64());
+                    o != IntPtr.Zero && owners.Count < 16; o = Native.GetWindow(o, 4))
+                    owners.Add(new Dictionary<string, object> { { "hwnd", o.ToInt64() }, { "pid", (long)Native.ResolvedWindowPid(o) } });
                 windows.Add(new Dictionary<string, object>
                 {
                     { "hwnd", hwndVal }, { "exists", exists },
-                    { "pid", (long)pid }, { "owners", owners },
+                    { "pid", exists ? (long)Native.ResolvedWindowPid(hwnd) : 0L },
+                    { "owners", owners },
                     { "root", root.ToInt64() },
                     { "root_pid", exists ? (long)Native.ResolvedWindowPid(root) : 0L },
                 });
@@ -5586,7 +5586,9 @@ namespace FastWinCua
         {
             long hwndVal = GetLong(p, "hwnd", 0);
             if (hwndVal == 0) return Err("screenshot requires hwnd");
-            int maxDim = Math.Max(256, Math.Min(2048, GetInt(p, "max_dim", 1024)));
+            // Pictures of one window keep one size unless the caller asks for another, so their coordinates agree.
+            ScreenshotMeta last;
+            int maxDim = Math.Max(256, Math.Min(2048, GetInt(p, "max_dim", ScreenshotByHwnd.TryGetValue(hwndVal, out last) ? last.MaxDim : 1024)));
             string outFile = GetStr(p, "out_file", "");
             Dictionary<string, object> error;
             using (var shot = CaptureShot(new IntPtr(hwndVal), "screenshot", out error))
@@ -5781,9 +5783,14 @@ namespace FastWinCua
                     Thread.Sleep(AfterSettlePollMs);
                     IntPtr now = ModalOrSelf(parent); // a dialog can open (or close) while the window settles
                     bool switched = now != hwnd;
+                    Shot next = CaptureShot(now, "after picture", out error);
+                    if (next == null)
+                    {
+                        if (!switched) break; // closed or hung meanwhile: the frame in hand is the last good one
+                        if (sw.ElapsedMilliseconds >= AfterSettleMaxMs) return new AfterImage { Result = error };
+                        continue; // a dialog that has not drawn itself yet
+                    }
                     hwnd = now;
-                    Shot next = CaptureShot(hwnd, "after picture", out error);
-                    if (next == null) break; // closed or hung meanwhile: the frame in hand is the last good one
                     shot.Dispose();
                     shot = next;
                     PixelFrame cur = Downsample(shot.Raw);
