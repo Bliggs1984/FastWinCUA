@@ -83,13 +83,25 @@ Then ask your agent something like "Open Calculator and work out 7 x 6" or "Open
 | `win_list` | Lists top-level windows, monitors and whether each app is responding. |
 | `win_open` | Opens or finds an app in the background and returns its controls as numbered rows. |
 | `win_tree` | Reads a window's controls again, optionally filtered by a query. |
-| `win_act` | Runs steps on a window: `invoke`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `set_range`, background clicks, drags, typing and keys, `scroll_bg`, `menu`, `wait_for`, `wait_stable`, `set_frame`, `close`. Each input step reports `effect` (`changed` / `no_change` / `unknown`). |
-| `win_screenshot` | Captures one window, for visual apps such as Paint; clicks can then use screenshot coordinates. |
+| `win_act` | Runs steps on a window: `invoke`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `set_range`, background clicks, drags, typing and keys, `scroll_bg`, `menu`, `wait_for`, `wait_stable`, `set_frame`, `close`. Each input step reports `effect` (`changed` / `no_change` / `unknown`). In visual apps the reply includes an after picture (see below). |
+| `win_screenshot` | Captures one window, for a first look at a visual app such as Paint; clicks can then use screenshot coordinates. |
 | `web_open` | Opens a URL in the isolated browser and returns the page text and its interactive elements in one call. |
 | `web_read` | Reads the current page again, optionally with a screenshot. |
 | `web_act` | Clicks, types, presses keys, selects, uploads, scrolls, handles dialogs, navigates. |
 | `web_eval` | Runs a JavaScript expression in the page. |
 | `run_batch` | Chains several of the calls above in one request, piping results (`$0.hwnd`). |
+
+## The after picture
+
+In apps you can only work by looking (Paint, games, canvases), `win_act` returns a small JPEG of the window in the same reply, so the agent sees what its action did without a separate `win_screenshot` call. Its next step can use coordinates from that picture with `coord_space: "screenshot"`.
+
+- **When it is sent:** a step used coordinates or a drag, a change was visible only in pixels, or a step seemed to do nothing. Apps that describe their controls well get text only. `observe_image: true` or `false` overrides this for one call.
+- **Size:** 768 px on the long side, or the size of the last `win_screenshot` of that window, so coordinates from either picture stay right while the window keeps its size (`scale_changed` warns when it did not).
+- **Timing:** it is taken once the window stops repainting, or after about 150 ms if it never does (`still_changing: true`).
+- **Dialogs:** if a modal dialog opened, the picture shows the dialog and `dialog_hwnd` is the window to act on.
+- **`run_batch`:** one picture per window, from the last call that looks at it.
+
+Measured in Windows 11 Paint (1800x1570 window, 10 strokes each way): the picture added 14 ms to a 552 ms `win_act` and replaced a 54 ms `win_screenshot` call plus the model turn needed to ask for it.
 
 ## Which monitor
 
@@ -137,6 +149,7 @@ Its optional `use_jev` page triage calls the paid TypeSafe Jev API and is off un
 node scripts\verify-proxy.mjs          # no GUI: schemas, privacy rules, worker self-test
 node scripts\live-smoke.mjs            # opens real windows (Notepad, Calculator, a browser)
 node tests\live-gapfix-native.mjs      # effect checks, hung apps, refusals, monitor placement
+node tests\effect\after-image.mjs      # win_act's after picture (run tests\fixtures\build.ps1 first)
 ```
 
 The live tests open windows on your screen, so run them when you are not using the PC.

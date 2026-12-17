@@ -201,6 +201,38 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   assert.equal(page.images[0].mimeType, "image/jpeg");
   const failed = extractImages("win_screenshot", { ok: false, base64: "AAAA" });
   assert.equal(failed.images.length, 0, "failed results keep their payload untouched");
+  // win_act's after picture: a JPEG block, lifted out of stopped calls (ok:false) and run_batch results too.
+  for (const ok of [true, false]) {
+    const after = extractImages("win_act", { ok, image: { width: 8, scale: 0.5, base64: "DDDD" }, results: [] });
+    assert.deepEqual(after.cleaned, { ok, image: { width: 8, scale: 0.5 }, results: [] });
+    assert.deepEqual(after.images, [{ type: "image", data: "DDDD", mimeType: "image/jpeg" }]);
+  }
+  const stopped = extractImages("run_batch", { ok: false, results: [{ tool: "win_act", result: { ok: false, image: { base64: "EEEE" } } }] });
+  assert.equal(stopped.images.length, 1);
+  assert.ok(!JSON.stringify(stopped.cleaned).includes("EEEE"), "base64 must not reach the JSON text");
+
+  // When win_act sends that picture.
+  {
+    const { wantsAfterImage } = fwc;
+    const seen = (effect, effect_evidence) => ({ ok: true, effect, effect_evidence });
+    const uia = [{ action: "invoke", token: "s1:4" }];
+    const draw = [{ action: "drag_bg", x: 1, y: 1, to_x: 9, to_y: 9, coord_space: "screenshot" }];
+    const want = (o) => wantsAfterImage(o);
+    assert.equal(want({ steps: uia, results: [seen("changed", "uia")] }), false, "a change the UI tree shows needs no picture");
+    assert.equal(want({ steps: uia, results: [seen("changed", "pixels")] }), true, "a change seen only in pixels does");
+    assert.equal(want({ steps: uia, results: [seen("no_change", "uia+pixels")] }), true, "a suspected no-op does");
+    assert.equal(want({ steps: draw, results: [seen("changed", "uia")] }), true, "Paint reports strokes as uia changes");
+    assert.equal(want({ steps: [{ action: "click_bg", x: 5, y: 5 }], results: [{ ok: true }] }), true, "a coordinate click is visual even unverified");
+    assert.equal(want({ steps: [{ action: "click_bg", token: "s1:4" }], results: [seen("changed", "uia")] }), false);
+    assert.equal(want({ observe_image: false, steps: draw, results: [seen("changed", "pixels")] }), false);
+    assert.equal(want({ observe_image: true, steps: uia, results: [seen("changed", "uia")] }), true);
+    assert.equal(want({ steps: draw, results: [{ ok: false, code: "user_active", error: "x" }] }), false, "a gate refusal changed nothing");
+    assert.equal(want({ steps: draw, results: [{ ok: false, code: "user_interrupted", partial_input: true }] }), true);
+    assert.equal(want({ steps: draw, results: [{ ok: false, error: "Window moved/resized since the last win_screenshot" }] }), true, "a stale picture is answered with a fresh one");
+    assert.equal(want({ steps: [...draw, { action: "close" }], results: [seen("changed", "uia"), { ok: true }] }), false);
+    assert.equal(want({ steps: uia, results: [seen("changed", "uia")], carried: true }), true, "run_batch: the last call shows an earlier call's strokes");
+    assert.equal(want({ observe_image: true, steps: draw, results: [] }), false, "nothing ran, nothing to show");
+  }
   const batch = extractImages("run_batch", {
     ok: true,
     results: [

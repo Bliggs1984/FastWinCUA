@@ -34,7 +34,7 @@ const MAX_PERF_LOG_BYTES = 2 * 1024 * 1024;
 const SERVER_INSTRUCTIONS = [
   "FastWinCUA: DEFAULT fast computer use on this PC. Background Windows UIA + an isolated, signed-out browser over CDP. $0.",
   `- ${PLACEMENT_HINT} Results report focus_changed; it should be false.`,
-  "- DESKTOP APP: `win_open({app:'notepad'})` returns hwnd + stable UIA rows `[N]`. Act with `win_act({hwnd, steps:[{action:'invoke', token:'s3:12'}]})` (supports invoke, set_value, toggle, select, expand, collapse, set_range, click_bg, double_click_bg, right_click_bg, type_bg, key_bg, scroll_bg, menu, wait_for, wait_stable, set_frame, close). For visual apps use `win_screenshot` then `click_bg` with `coord_space:'screenshot'`.",
+  "- DESKTOP APP: `win_open({app:'notepad'})` returns hwnd + stable UIA rows `[N]`. Act with `win_act({hwnd, steps:[{action:'invoke', token:'s3:12'}]})` (supports invoke, set_value, toggle, select, expand, collapse, set_range, click_bg, double_click_bg, right_click_bg, type_bg, key_bg, scroll_bg, menu, wait_for, wait_stable, set_frame, close). For visual apps use `win_screenshot` once, then steps with `coord_space:'screenshot'`: `win_act` replies with an after picture whenever steps used picture coordinates or the UI tree can't show the result. Take the next coordinates from that picture; don't call `win_screenshot` again.",
   "- Every input step reports `effect` (changed/no_change/unknown); `suspected_noop:true` means a step showed no visible change (app still loading? wrong spot?): look before repeating it. Refusals carry `code`, `covering` windows and `next` fixes (a clear `set_frame` rect, `raise:true`). A burst left-click hands focus back, which can close a menu/dropdown it opened: open those with invoke/expand/menu.",
   "- WEB PAGE: `web_open({url, include_elements:true})` opens & returns text + interactive elements (`ref:'w1:3'`) in ONE call. Act with `web_act({steps:[{action:'type', ref:'w1:3', text:'x'}, {action:'press', key:'Enter'}]})` (returns compact `observed` state by default; supports click, double_click, right_click, hover, drag, type, press with Ctrl/Shift/Alt chords, select, upload, scroll, dialog, wait_for, navigate, back, forward, reload). Use `web_read({include_screenshot:true})` for visual/canvas pages.",
   "- The isolated browser is NOT logged in to anything. If the user says to use their open/logged-in browser, use cua-driver `fast_web_open` instead.",
@@ -67,7 +67,7 @@ const WIN_STEP = {
     steps: { type: "integer", description: "drag_bg steps per segment" },
     burst: { type: "boolean", description: "click/drag: real mouse for Start/taskbar, WinUI3/GPU canvases (unoccluded, one monitor); restores cursor+focus; drag_bg default auto, false=bg only" },
     raise: { type: "boolean", description: "burst: lift above normal windows, no activation; z-order restored" },
-    coord_space: { type: "string", enum: ["window", "screenshot"], description: "'screenshot' = pixels from win_screenshot" },
+    coord_space: { type: "string", enum: ["window", "screenshot"], description: "'screenshot' = pixels of this window's latest picture" },
     direction: { type: "string", enum: ["up", "down"] },
     amount: { type: "integer" },
     menu_path: { type: "array", items: { type: "string" }, description: "Menu path (any app), e.g. ['File','Save']" },
@@ -139,7 +139,7 @@ const TOOLS = [
   },
   {
     name: "win_open",
-    description: "1-call find or background-launch (SW_SHOWNOACTIVATE) any desktop app and return its lean UIA tree `[N]`. Reports focus_changed and placement_ok.",
+    description: "1-call find or background-launch any desktop app and return its lean UIA tree `[N]`. Reports focus_changed and placement_ok.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -177,7 +177,7 @@ const TOOLS = [
   },
   {
     name: "win_act",
-    description: "Batch background desktop actions in ONE call; stops at first failure. Input steps report `effect`; result adds `suspected_noop` + UIA diff. Hung apps: `app_not_responding`.",
+    description: "Batch background desktop actions in ONE call; stops at first failure. Input steps report `effect`; adds `suspected_noop`, UIA diff and, for visual steps, an after picture.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -186,15 +186,16 @@ const TOOLS = [
         hwnd: { type: "integer", description: "Target window handle" },
         steps: { type: "array", description: "Ordered steps", items: WIN_STEP },
         allow_user_window: { type: "boolean", description: "Act on a window no agent opened (user asked)" },
-        observe_diff: { type: "boolean", description: "Return UIA diff after last step (default true)" },
+        observe_diff: { type: "boolean", description: "UIA diff after last step (default true)" },
         observe_query: { type: "string", description: "Query filter for the diff" },
+        observe_image: { type: "boolean", description: "After picture (default: if visual)" },
         verify: { type: "boolean", description: "Effect check per input step (default true)" },
       },
     },
   },
   {
     name: "win_screenshot",
-    description: "Background PNG screenshot of any window (PrintWindow, occlusion-checked BitBlt fallback, no focus steal). Returns scale/offset for `click_bg(coord_space:'screenshot')`; re-capture after moves.",
+    description: "Background PNG screenshot of any window (no focus steal), for steps with `coord_space:'screenshot'`. Not needed after a win_act that returned a picture.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -420,9 +421,31 @@ export function winStepCall(s, hwnd, expectPid, verify) {
   return ["act", { ...s, hwnd, expect_pid: expectPid, verify: verify !== false && s?.verify !== false }];
 }
 
+// Pointer steps aimed at a picture rather than a UIA row: the agent is working by sight.
+const COORD_ACTIONS = new Set(["click_bg", "double_click_bg", "right_click_bg", "scroll_bg"]);
+export function isVisualStep(s) {
+  const a = String(s?.action || "").toLowerCase();
+  if (a === "drag_bg" || s?.coord_space === "screenshot") return true;
+  return COORD_ACTIONS.has(a) && !s?.token && s?.x !== undefined && s?.x !== null;
+}
+
+// Should this win_act reply carry an after picture? observe_image decides when given. Otherwise only when the text
+// in the reply cannot show the result: visual steps ran, a change was seen only in pixels, or an input did nothing.
+// `carried`: an earlier win_act of the same run_batch left its picture to this call. A call whose first step was
+// refused by a safety gate (those carry a `code`) changed nothing, so the agent's last picture is still right.
+export function wantsAfterImage({ observe_image, steps = [], results = [], carried = false }) {
+  const ran = steps.slice(0, results.length);
+  if (!ran.length || ran.some((s) => String(s?.action || "").toLowerCase() === "close")) return false;
+  if (typeof observe_image === "boolean") return observe_image;
+  if (carried) return true;
+  const [first] = results;
+  if (results.length === 1 && first?.ok === false && first.code && !first.partial_input && !(first.clicks_delivered > 0)) return false;
+  return ran.some(isVisualStep) || results.some((r) => r?.effect === "no_change" || (r?.effect === "changed" && r.effect_evidence === "pixels"));
+}
+
 async function handleWinAct(args, ctx = {}) {
   const t0 = performance.now();
-  const { steps = [], observe_diff = true, observe_query = "", allow_user_window = false, verify = true } = args || {};
+  const { steps = [], observe_diff = true, observe_query = "", allow_user_window = false, verify = true, observe_image } = args || {};
   const hwnd = Number(args?.hwnd) || 0;
   if (!hwnd) return { ok: false, error: "win_act requires hwnd" };
   const results = [];
@@ -458,7 +481,27 @@ async function handleWinAct(args, ctx = {}) {
     if (!e.effect) return results.some((r) => r?.clicks_delivered > 0 || r?.partial_input) ? { effect: "unknown" } : {};
     return e.effect === "no_change" ? { ...e, effect: "unknown" } : e;
   };
-  const failure = (r, extra = {}) => withTiming({
+  // The after picture (see wantsAfterImage). A run_batch call followed by another look at this window leaves its
+  // picture to that call. Never fails the act: a picture that could not be taken is reported as image.error.
+  const imageWanted = () => {
+    if (!wantsAfterImage({ observe_image, steps, results, carried: ctx.carriedImages?.has(hwnd) })) return false;
+    const failed = results.some((r) => r?.ok === false || r?.pending);
+    if (observe_image === undefined && !failed && ctx.seenLater?.(hwnd)) { ctx.carriedImages?.add(hwnd); return false; }
+    return true;
+  };
+  const imageField = (img) => {
+    if (!img) return {};
+    if (img.ok) ctx.carriedImages?.delete(hwnd);
+    const { ok, late_effect, ...rest } = img;
+    return { image: ok ? rest : { error: img.error, ...(img.code ? { code: img.code } : {}) } };
+  };
+  const stopImage = async () => {
+    if (!imageWanted() || results.some((r) => r?.code === "window_gone" || r?.code === "app_not_responding")) return {};
+    const img = await winWorker.call("after_image", { hwnd, expect_pid: expectPid }, 5000, { soft: true }).catch((e) => ({ ok: false, error: e.message }));
+    timing.push({ a: "after_image", ...(img?.__t || {}) });
+    return imageField(img);
+  };
+  const failure = (r, image, extra = {}) => withTiming({
     ok: false,
     ...stoppedSummary(),
     error: r.error,
@@ -466,6 +509,7 @@ async function handleWinAct(args, ctx = {}) {
     ...(r.covering ? { covering: r.covering } : {}),
     ...(r.next ? { next: r.next } : {}),
     ...extra,
+    ...image,
     results,
     elapsed_ms: elapsed(),
   });
@@ -502,12 +546,14 @@ async function handleWinAct(args, ctx = {}) {
     results.push(r);
     const stepTiming = { a: action, ...(r?.__t || {}) };
     timing.push(stepTiming);
-    if (!r.ok) return failure(r, { failed_step: i + 1 });
+    if (!r.ok) return failure(r, await stopImage(), { failed_step: i + 1 });
     if (r.pending) {
+      const image = await stopImage();
       return withTiming({
         ok: false,
         ...stoppedSummary(),
         error: `Step ${i + 1} (${action}) is still running (often a dialog opened). Stopped before the remaining ${steps.length - i - 1} step(s); re-read with win_tree.`,
+        ...image,
         results,
         elapsed_ms: elapsed(),
       });
@@ -520,11 +566,18 @@ async function handleWinAct(args, ctx = {}) {
     }
   }
 
+  // With a picture wanted, the worker takes it while it reads the tree, so it adds little to the call.
+  const wantImage = imageWanted();
   let diff = null;
+  let image = null;
   if (observe_diff && !steps.some((s) => String(s?.action || "").toLowerCase() === "close")) {
-    diff = await winWorker.call("get_tree", { hwnd, since: "latest", query: observe_query });
+    diff = await winWorker.call("get_tree", { hwnd, since: "latest", query: observe_query, ...(wantImage ? { after_image: true, expect_pid: expectPid } : {}) });
     takeLate(diff);
+    image = diff?.image;
     timing.push({ a: "observe_diff", ...(diff?.__t || {}) });
+  } else if (wantImage) {
+    image = await winWorker.call("after_image", { hwnd, expect_pid: expectPid }, 5000, { soft: true }).catch((e) => ({ ok: false, error: e.message }));
+    timing.push({ a: "after_image", ...(image?.__t || {}) });
   }
   const changed = diff?.ok && diff.diff === true && !/^no change since/.test(String(diff.markdown || ""));
   return withTiming({
@@ -533,6 +586,7 @@ async function handleWinAct(args, ctx = {}) {
     results,
     ...effectSummary(),
     ...(diff ? { snapshot_id: diff.snapshot_id, diff: diff.markdown, observed_change: Boolean(changed) } : {}),
+    ...imageField(image),
   });
 }
 
@@ -635,6 +689,7 @@ async function dispatchTool(name, args = {}, ctx = {}) {
       const t0 = performance.now();
       const out = [];
       const calls = args.calls || [];
+      const carriedImages = new Set();
       for (let i = 0; i < calls.length; i++) {
         if (ctx.isCancelled?.()) {
           return { ok: false, cancelled: true, error: `Batch cancelled before call ${i + 1}`, elapsed_ms: Math.round(performance.now() - t0), results: out };
@@ -644,7 +699,10 @@ async function dispatchTool(name, args = {}, ctx = {}) {
           return { ok: false, error: `Invalid batch tool: ${item?.tool}`, results: out };
         }
         const resolvedArgs = resolveBatchValue(item.args || {}, out);
-        const r = await dispatchTool(item.tool, resolvedArgs, ctx);
+        // win_act leaves its automatic after picture to the last call of the batch that looks at the same window.
+        const seenLater = (hwnd) => calls.slice(i + 1).some((c) => (c?.tool === "win_act" || c?.tool === "win_screenshot") &&
+          c.args?.observe_image !== false && Number(resolveBatchValue(c.args?.hwnd, out)) === hwnd);
+        const r = await dispatchTool(item.tool, resolvedArgs, { ...ctx, carriedImages, seenLater });
         out.push({ tool: item.tool, result: r });
         if (r?.ok === false) {
           return { ok: false, error: r.error || `${item.tool} failed`, elapsed_ms: Math.round(performance.now() - t0), results: out };
@@ -662,7 +720,14 @@ async function dispatchTool(name, args = {}, ctx = {}) {
 export function extractImages(name, res) {
   const images = [];
   const stripOne = (toolName, obj) => {
-    if (!obj || typeof obj !== "object" || !obj.ok) return obj;
+    if (!obj || typeof obj !== "object") return obj;
+    // A stopped win_act (ok:false) carries its after picture too.
+    if (toolName === "win_act" && typeof obj.image?.base64 === "string") {
+      const { base64, ...image } = obj.image;
+      images.push({ type: "image", data: base64, mimeType: "image/jpeg" });
+      return { ...obj, image };
+    }
+    if (!obj.ok) return obj;
     if (toolName === "win_screenshot" && typeof obj.base64 === "string") {
       const { base64, ...meta } = obj;
       images.push({ type: "image", data: base64, mimeType: "image/png" });
