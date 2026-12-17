@@ -85,6 +85,9 @@ try {
   r = await S.call("run_batch", { calls: [1, 2, 3].map(() => ({ tool: "win_act", args: { hwnd, steps: [click({ x: 300, y: 300 })] } })) });
   check("run_batch sends one picture, from its last look at the window", r.res.ok && r.images === 1 && Boolean(r.res.results[2].result.image) && !r.res.results[0].result.image, { images: r.images });
 
+  r = await S.call("run_batch", { calls: [{ tool: "win_act", args: { hwnd, steps: [click({ x: 300, y: 300 })] } }, { tool: "win_screenshot", args: { hwnd, max_dim: 1000, out_file: tmp } }] });
+  check("a screenshot saved to a file does not replace the picture", r.res.ok && r.images === 1, { images: r.images });
+
   // 5. A modal dialog is its own window: the picture shows it, and its coordinates click into it.
   r = await S.call("win_act", { hwnd, steps: [{ action: "right_click_bg", x: 300, y: 300, coord_space: "screenshot" }] });
   const d = r.res.image;
@@ -105,7 +108,7 @@ try {
   r = await S.call("win_act", { hwnd: a.hwnd, steps: [click(ta || { x: 1, y: 1 })] });
   const sa = await score(S, a.hwnd);
   check("and a click from it hits", sa[0] === 1, { target: ta, score: sa, error: r.res.error });
-  check("no focus taken", o.focus_changed === false && a.focus_changed === false);
+  check("opening took no focus", o.focus_changed === false && a.focus_changed === false);
 } finally {
   for (const hwnd of opened) await S.call("win_act", { hwnd, steps: [{ action: "close" }] });
   await S.stop();

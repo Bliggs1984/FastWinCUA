@@ -230,6 +230,7 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
     assert.equal(want({ steps: draw, results: [{ ok: false, code: "user_interrupted", partial_input: true }] }), true);
     assert.equal(want({ steps: draw, results: [{ ok: false, error: "Window moved/resized since the last win_screenshot" }] }), true, "a stale picture is answered with a fresh one");
     assert.equal(want({ steps: [...draw, { action: "close" }], results: [seen("changed", "uia"), { ok: true }] }), false);
+    assert.equal(want({ observe_image: true, steps: [{ action: "close" }], results: [{ ok: true }] }), true, "asked for: a save prompt may keep the window open");
     assert.equal(want({ steps: uia, results: [seen("changed", "uia")], carried: true }), true, "run_batch: the last call shows an earlier call's strokes");
     assert.equal(want({ observe_image: true, steps: draw, results: [] }), false, "nothing ran, nothing to show");
   }
@@ -504,6 +505,10 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
     assert.deepEqual(decide({ hwnd: 111, pid: 7 }), [false, "owned_by_agent", "A1"], "other live agent");
     assert.deepEqual(decide({ hwnd: 111, pid: 7 }, true), [false, "owned_by_agent", "A1"], "allow_user_window does not override another agent");
     assert.deepEqual(decide({ hwnd: 112, pid: 7, root: 111, root_pid: 7 }), [false, "owned_by_agent", "A1"], "dialog of another agent's window");
+    // Windows Forms dialogs are their own root: the owner links decide, past an unregistered hidden owner (90) too.
+    assert.deepEqual(decide({ hwnd: 12, pid: 7, owners: [10, 90] }), [true, "dialog", null], "owner-linked dialog of self");
+    assert.deepEqual(decide({ hwnd: 112, pid: 7, owners: [111, 90] }, true), [false, "owned_by_agent", "A1"], "owner-linked dialog of another agent");
+    assert.deepEqual(decide({ hwnd: 111, pid: 7, owners: [10] }), [false, "owned_by_agent", "A1"], "another agent's own window, even if ours owns it");
     assert.deepEqual(decide({ hwnd: 111, pid: 7 }, false, { live: new Set() }), [false, "not_owned", null], "dead agent's window = user window");
     assert.deepEqual(decide({ hwnd: 500, pid: 50 }), [false, "not_owned", null], "user window");
     assert.deepEqual(decide({ hwnd: 500, pid: 50 }, true), [true, "user", null], "user window with allow_user_window");

@@ -435,8 +435,9 @@ export function isVisualStep(s) {
 // refused by a safety gate (those carry a `code`) changed nothing, so the agent's last picture is still right.
 export function wantsAfterImage({ observe_image, steps = [], results = [], carried = false }) {
   const ran = steps.slice(0, results.length);
-  if (!ran.length || ran.some((s) => String(s?.action || "").toLowerCase() === "close")) return false;
+  if (!ran.length) return false;
   if (typeof observe_image === "boolean") return observe_image;
+  if (ran.some((s) => String(s?.action || "").toLowerCase() === "close")) return false;
   if (carried) return true;
   const [first] = results;
   if (results.length === 1 && first?.ok === false && first.code && !first.partial_input && !(first.clicks_delivered > 0)) return false;
@@ -481,18 +482,18 @@ async function handleWinAct(args, ctx = {}) {
     if (!e.effect) return results.some((r) => r?.clicks_delivered > 0 || r?.partial_input) ? { effect: "unknown" } : {};
     return e.effect === "no_change" ? { ...e, effect: "unknown" } : e;
   };
-  // The after picture (see wantsAfterImage). A run_batch call followed by another look at this window leaves its
-  // picture to that call. Never fails the act: a picture that could not be taken is reported as image.error.
+  // The after picture (see wantsAfterImage). A run_batch call leaves its picture to the next call when that one
+  // looks at the same window. Never fails the act: a picture that could not be taken is reported as image.error.
   const imageWanted = () => {
     if (!wantsAfterImage({ observe_image, steps, results, carried: ctx.carriedImages?.has(hwnd) })) return false;
     const failed = results.some((r) => r?.ok === false || r?.pending);
-    if (observe_image === undefined && !failed && ctx.seenLater?.(hwnd)) { ctx.carriedImages?.add(hwnd); return false; }
+    if (observe_image === undefined && !failed && ctx.seenNext?.(hwnd)) { ctx.carriedImages?.add(hwnd); return false; }
     return true;
   };
   const imageField = (img) => {
     if (!img) return {};
     if (img.ok) ctx.carriedImages?.delete(hwnd);
-    const { ok, late_effect, ...rest } = img;
+    const { ok, ...rest } = img;
     return { image: ok ? rest : { error: img.error, ...(img.code ? { code: img.code } : {}) } };
   };
   const stopImage = async () => {
@@ -699,10 +700,12 @@ async function dispatchTool(name, args = {}, ctx = {}) {
           return { ok: false, error: `Invalid batch tool: ${item?.tool}`, results: out };
         }
         const resolvedArgs = resolveBatchValue(item.args || {}, out);
-        // win_act leaves its automatic after picture to the last call of the batch that looks at the same window.
-        const seenLater = (hwnd) => calls.slice(i + 1).some((c) => (c?.tool === "win_act" || c?.tool === "win_screenshot") &&
-          c.args?.observe_image !== false && Number(resolveBatchValue(c.args?.hwnd, out)) === hwnd);
-        const r = await dispatchTool(item.tool, resolvedArgs, { ...ctx, carriedImages, seenLater });
+        // win_act leaves its automatic after picture to the next call when that one shows the same window.
+        const next = calls[i + 1];
+        const nextShows = next?.tool === "win_act" ? next.args?.observe_image !== false : next?.tool === "win_screenshot" && !next.args?.out_file;
+        const seenNext = (hwnd) => nextShows && Number(resolveBatchValue(next.args?.hwnd, out)) === hwnd;
+        const r = await dispatchTool(item.tool, resolvedArgs, { ...ctx, carriedImages, seenNext });
+        if (item.tool === "win_screenshot" && r?.ok) carriedImages.delete(Number(resolvedArgs.hwnd));
         out.push({ tool: item.tool, result: r });
         if (r?.ok === false) {
           return { ok: false, error: r.error || `${item.tool} failed`, elapsed_ms: Math.round(performance.now() - t0), results: out };

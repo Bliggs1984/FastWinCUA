@@ -2429,17 +2429,17 @@ namespace FastWinCua
                 bool exists = hwndVal != 0 && Native.IsWindow(hwnd);
                 IntPtr root = exists ? Native.GetAncestor(hwnd, Native.GA_ROOTOWNER) : IntPtr.Zero;
                 if (root == IntPtr.Zero) root = hwnd;
-                // GA_ROOTOWNER stops at a dialog without WS_POPUP (every Windows Forms one): follow its owner link.
-                for (int hop = 0; exists && hop < 16; hop++)
-                {
-                    IntPtr owner = Native.GetWindow(root, 4 /* GW_OWNER */);
-                    if (owner == IntPtr.Zero) break;
-                    root = owner;
-                }
+                // GA_ROOTOWNER stops at a dialog without WS_POPUP (every Windows Forms one), so also list the owner links,
+                // nearest first, and only while they stay in the window's own process.
+                uint pid = exists ? Native.ResolvedWindowPid(hwnd) : 0;
+                var owners = new List<object>();
+                for (IntPtr o = exists ? Native.GetWindow(hwnd, 4 /* GW_OWNER */) : IntPtr.Zero;
+                    o != IntPtr.Zero && owners.Count < 16 && Native.ResolvedWindowPid(o) == pid; o = Native.GetWindow(o, 4))
+                    owners.Add(o.ToInt64());
                 windows.Add(new Dictionary<string, object>
                 {
                     { "hwnd", hwndVal }, { "exists", exists },
-                    { "pid", exists ? (long)Native.ResolvedWindowPid(hwnd) : 0L },
+                    { "pid", (long)pid }, { "owners", owners },
                     { "root", root.ToInt64() },
                     { "root_pid", exists ? (long)Native.ResolvedWindowPid(root) : 0L },
                 });
@@ -4533,7 +4533,7 @@ namespace FastWinCua
 
             ScreenshotMeta meta;
             if (!ScreenshotByHwnd.TryGetValue(hwnd.ToInt64(), out meta))
-                return "No screenshot for this hwnd yet; capture one before using screenshot coordinates";
+                return "No picture of this hwnd yet: take coordinates from the one in this reply, or from win_screenshot if there is none";
             Native.RECT bounds;
             if (!Native.GetWindowRect(hwnd, out bounds)) return "Cannot read window bounds";
             var shot = meta.WindowRect;
@@ -4541,7 +4541,7 @@ namespace FastWinCua
                 return "Window moved/resized since the last win_screenshot (was " + (shot.Right - shot.Left) + "x" +
                     (shot.Bottom - shot.Top) + " at " + shot.Left + "," + shot.Top + ", now " + (bounds.Right - bounds.Left) + "x" +
                     (bounds.Bottom - bounds.Top) + " at " + bounds.Left + "," + bounds.Top +
-                    "); capture again before using screenshot coordinates";
+                    "): take new coordinates from the picture in this reply, or from win_screenshot if there is none";
             origin = new Native.POINT { X = bounds.Left, Y = bounds.Top };
             scale = meta.Scale;
             return null;
@@ -5744,31 +5744,31 @@ namespace FastWinCua
             IntPtr hwnd = new IntPtr(GetLong(p, "hwnd", 0));
             var gone = CheckWindowGone(p);
             if (gone != null) return Task.FromResult(new AfterImage { Result = gone });
-            // A modal dialog (its owner is disabled) is a separate window the owner's capture does not show, and the
-            // only thing the agent can act on next: picture that instead.
-            IntPtr target = hwnd;
-            if (Native.IsWindow(hwnd) && !Native.IsWindowEnabled(hwnd))
-            {
-                IntPtr popup = Native.GetWindow(hwnd, Native.GW_ENABLEDPOPUP);
-                if (popup != IntPtr.Zero && popup != hwnd && Native.IsWindowVisible(popup) && !Native.IsCloaked(popup)) target = popup;
-            }
-            long key = target.ToInt64();
-            ScreenshotMeta last;
-            int maxDim = ScreenshotByHwnd.TryGetValue(key, out last) ? last.MaxDim : AfterImageDim;
+            long key = hwnd.ToInt64();
             // A capture that outlived its wait keeps its bitmap until PrintWindow returns: never pile up more.
             if (!_afterCapturing.TryAdd(key, 0)) return Task.FromResult(new AfterImage { Result = ErrCode("capture_busy", "an earlier capture of this window has not returned") });
             return Task.Run(() =>
             {
-                try { return TakeAfterImage(target, maxDim, target != hwnd, last); }
+                try { return TakeAfterImage(hwnd); }
                 catch (Exception ex) { return new AfterImage { Result = Err(ex.Message) }; }
                 finally { byte ignored; _afterCapturing.TryRemove(key, out ignored); }
             });
         }
 
-        private static AfterImage TakeAfterImage(IntPtr hwnd, int maxDim, bool dialog, ScreenshotMeta last)
+        // A modal dialog (its owner is disabled) is a separate window the owner's capture does not show, and the only
+        // thing the agent can act on next: picture that instead.
+        private static IntPtr ModalOrSelf(IntPtr hwnd)
+        {
+            if (!Native.IsWindow(hwnd) || Native.IsWindowEnabled(hwnd)) return hwnd;
+            IntPtr popup = Native.GetWindow(hwnd, Native.GW_ENABLEDPOPUP);
+            return popup != IntPtr.Zero && Native.IsWindowVisible(popup) && !Native.IsCloaked(popup) ? popup : hwnd;
+        }
+
+        private static AfterImage TakeAfterImage(IntPtr parent)
         {
             var sw = Stopwatch.StartNew();
             Dictionary<string, object> error;
+            IntPtr hwnd = ModalOrSelf(parent);
             Shot shot = CaptureShot(hwnd, "after picture", out error);
             if (shot == null) return new AfterImage { Result = error };
             bool animating = false;
@@ -5779,22 +5779,26 @@ namespace FastWinCua
                 for (;;)
                 {
                     Thread.Sleep(AfterSettlePollMs);
+                    IntPtr now = ModalOrSelf(parent); // a dialog can open (or close) while the window settles
+                    bool switched = now != hwnd;
+                    hwnd = now;
                     Shot next = CaptureShot(hwnd, "after picture", out error);
                     if (next == null) break; // closed or hung meanwhile: the frame in hand is the last good one
                     shot.Dispose();
                     shot = next;
                     PixelFrame cur = Downsample(shot.Raw);
-                    if (!DiffFrames(prev, cur, null).Large) break;
+                    if (!switched && !DiffFrames(prev, cur, null).Large) break;
                     if (sw.ElapsedMilliseconds >= AfterSettleMaxMs) { animating = true; break; }
                     prev = cur;
                 }
-                var meta = shot.MetaFor(maxDim);
+                ScreenshotMeta last;
+                var meta = shot.MetaFor(ScreenshotByHwnd.TryGetValue(hwnd.ToInt64(), out last) ? last.MaxDim : AfterImageDim);
                 var image = new Dictionary<string, object>
                 {
                     { "ok", true }, { "width", shot.Scaled(shot.Width, meta) }, { "height", shot.Scaled(shot.Height, meta) },
                     { "scale", Math.Round(meta.Scale, 4) }
                 };
-                if (dialog) { image["dialog_hwnd"] = hwnd.ToInt64(); image["title"] = TitleOf(hwnd); }
+                if (hwnd != parent) { image["dialog_hwnd"] = hwnd.ToInt64(); image["title"] = TitleOf(hwnd); }
                 if (animating) image["still_changing"] = true;
                 // Same size asked for, so only a resized window changes the scale: older coordinates would now miss.
                 if (last != null && Math.Abs(last.Scale - meta.Scale) > 1e-6)

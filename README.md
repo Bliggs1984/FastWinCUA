@@ -99,9 +99,9 @@ In apps you can only work by looking (Paint, games, canvases), `win_act` returns
 - **Size:** 768 px on the long side, or the size of the last `win_screenshot` of that window, so coordinates from either picture stay right while the window keeps its size (`scale_changed` warns when it did not).
 - **Timing:** it is taken once the window stops repainting, or after about 150 ms if it never does (`still_changing: true`).
 - **Dialogs:** if a modal dialog opened, the picture shows the dialog and `dialog_hwnd` is the window to act on.
-- **`run_batch`:** one picture per window, from the last call that looks at it.
+- **`run_batch`:** back-to-back `win_act` calls on one window share one picture, from the last of them.
 
-Measured in Windows 11 Paint (1800x1570 window, 10 strokes each way): the picture added 14 ms to a 552 ms `win_act` and replaced a 54 ms `win_screenshot` call plus the model turn needed to ask for it.
+Measured in Windows 11 Paint (1800x1570 window, 10 strokes each way): the picture added 11 ms to a 542 ms `win_act` and replaced a 51 ms `win_screenshot` call plus the model turn needed to ask for it.
 
 ## Which monitor
 
