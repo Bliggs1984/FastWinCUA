@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 // Start `node <serverPath>` and return { rpc, call, stop, proc }.
-// call(name, args) -> { res, ms, bytes, isError, images, raw } where ms is request-write -> response-line wall time.
+// call(name, args) -> { res, ms, bytes, isError, images, content } where ms is request-write -> response-line wall time.
 export function startMcp(serverPath, { env = {}, cwd, stderr = "ignore" } = {}) {
   const proc = spawn(process.execPath, [serverPath], {
     stdio: ["pipe", "pipe", stderr],
@@ -47,7 +47,7 @@ export function startMcp(serverPath, { env = {}, cwd, stderr = "ignore" } = {}) 
     let res;
     try { res = JSON.parse(text); } catch { res = { raw: text }; }
     if (m.error) res = { ok: false, error: m.error.message || String(m.error) };
-    return { res, ms, bytes, isError: Boolean(m.result?.isError || m.error), images: content.filter((c) => c.type === "image").length };
+    return { res, ms, bytes, isError: Boolean(m.result?.isError || m.error), images: content.filter((c) => c.type === "image").length, content };
   };
 
   // Clean shutdown: close stdin, wait for exit (kill after timeoutMs).

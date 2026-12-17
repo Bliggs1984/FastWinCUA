@@ -39,6 +39,7 @@ namespace FastWinCua
         public const uint SRCCOPY = 0x00CC0020;
         public const uint CWP_SKIPINVISIBLE = 0x0001;
         public const uint GW_HWNDPREV = 3;
+        public const uint GW_ENABLEDPOPUP = 6;
         public const uint GA_ROOT = 2;
         public const uint GA_ROOTOWNER = 3;
         public const int GWL_EXSTYLE = -20;
@@ -172,6 +173,7 @@ namespace FastWinCua
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
         [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+        [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
         [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowLong(IntPtr hwnd, int index);
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromRect(ref RECT rect, uint flags);
@@ -982,6 +984,7 @@ namespace FastWinCua
     internal sealed class ScreenshotMeta
     {
         public double Scale;
+        public int MaxDim; // requested size: win_act's after picture reuses it, so one window's pictures share a scale
         public int ClientOffsetX;
         public int ClientOffsetY;
         public Native.RECT WindowRect; // window rect at capture time (screenshot coords are only valid while it holds)
@@ -1660,7 +1663,11 @@ namespace FastWinCua
                             result = HandleCloseWindow(p);
                             break;
                         case "get_tree":
-                            result = HandleGetTree(p);
+                            // cap: get_tree.after_image (win_act's after picture, taken while the tree is read)
+                            result = GetBool(p, "after_image", false) ? TreeWithAfterImage(p) : HandleGetTree(p);
+                            break;
+                        case "after_image":
+                            result = FinishAfterImage(StartAfterImage(p));
                             break;
                         case "act":
                             result = HandleAct(p);
@@ -2422,10 +2429,17 @@ namespace FastWinCua
                 bool exists = hwndVal != 0 && Native.IsWindow(hwnd);
                 IntPtr root = exists ? Native.GetAncestor(hwnd, Native.GA_ROOTOWNER) : IntPtr.Zero;
                 if (root == IntPtr.Zero) root = hwnd;
+                // GA_ROOTOWNER stops at a dialog without WS_POPUP (every Windows Forms one), so also list the owner links,
+                // nearest first.
+                var owners = new List<object>();
+                for (IntPtr o = exists ? Native.GetWindow(hwnd, 4 /* GW_OWNER */) : IntPtr.Zero;
+                    o != IntPtr.Zero && owners.Count < 16; o = Native.GetWindow(o, 4))
+                    owners.Add(new Dictionary<string, object> { { "hwnd", o.ToInt64() }, { "pid", (long)Native.ResolvedWindowPid(o) } });
                 windows.Add(new Dictionary<string, object>
                 {
                     { "hwnd", hwndVal }, { "exists", exists },
                     { "pid", exists ? (long)Native.ResolvedWindowPid(hwnd) : 0L },
+                    { "owners", owners },
                     { "root", root.ToInt64() },
                     { "root_pid", exists ? (long)Native.ResolvedWindowPid(root) : 0L },
                 });
@@ -4519,7 +4533,7 @@ namespace FastWinCua
 
             ScreenshotMeta meta;
             if (!ScreenshotByHwnd.TryGetValue(hwnd.ToInt64(), out meta))
-                return "No screenshot for this hwnd yet; capture one before using screenshot coordinates";
+                return "No picture of this hwnd yet: take coordinates from the one in this reply, or from win_screenshot if there is none";
             Native.RECT bounds;
             if (!Native.GetWindowRect(hwnd, out bounds)) return "Cannot read window bounds";
             var shot = meta.WindowRect;
@@ -4527,7 +4541,7 @@ namespace FastWinCua
                 return "Window moved/resized since the last win_screenshot (was " + (shot.Right - shot.Left) + "x" +
                     (shot.Bottom - shot.Top) + " at " + shot.Left + "," + shot.Top + ", now " + (bounds.Right - bounds.Left) + "x" +
                     (bounds.Bottom - bounds.Top) + " at " + bounds.Left + "," + bounds.Top +
-                    "); capture again before using screenshot coordinates";
+                    "): take new coordinates from the picture in this reply, or from win_screenshot if there is none";
             origin = new Native.POINT { X = bounds.Left, Y = bounds.Top };
             scale = meta.Scale;
             return null;
@@ -5572,80 +5586,25 @@ namespace FastWinCua
         {
             long hwndVal = GetLong(p, "hwnd", 0);
             if (hwndVal == 0) return Err("screenshot requires hwnd");
-            IntPtr hwnd = new IntPtr(hwndVal);
-            if (!Native.IsWindow(hwnd)) return Err("Invalid or closed hwnd");
-            if (Native.IsIconic(hwnd)) return Err("Window is minimized; restore before screenshot");
-
-            int maxDim = Math.Max(256, Math.Min(2048, GetInt(p, "max_dim", 1024)));
+            // Pictures of one window keep one size unless the caller asks for another, so their coordinates agree.
+            ScreenshotMeta last;
+            int maxDim = Math.Max(256, Math.Min(2048, GetInt(p, "max_dim", ScreenshotByHwnd.TryGetValue(hwndVal, out last) ? last.MaxDim : 1024)));
             string outFile = GetStr(p, "out_file", "");
-            Native.RECT rc;
-            if (!Native.GetWindowRect(hwnd, out rc)) return Err("Cannot read window bounds");
-            int w = rc.Right - rc.Left;
-            int h = rc.Bottom - rc.Top;
-            if (w <= 0 || h <= 0) return Err("Window has empty bounds");
-
-            var origin = new Native.POINT();
-            if (!Native.ClientToScreen(hwnd, ref origin)) return Err("Cannot read window client origin");
-            var meta = new ScreenshotMeta
+            Dictionary<string, object> error;
+            using (var shot = CaptureShot(new IntPtr(hwndVal), "screenshot", out error))
             {
-                Scale = Math.Min(1.0, (double)maxDim / Math.Max(w, h)),
-                ClientOffsetX = origin.X - rc.Left,
-                ClientOffsetY = origin.Y - rc.Top,
-                WindowRect = rc
-            };
-            if (Native.IsHungAppWindow(hwnd)) return NotResponding(hwnd, "screenshot");
-            int tw = Math.Max(1, (int)Math.Round(w * meta.Scale));
-            int th = Math.Max(1, (int)Math.Round(h * meta.Scale));
-
-            // GDI draws RGB pixels and can leave their alpha bytes unset.
-            using (var raw = new Bitmap(w, h, PixelFormat.Format32bppRgb))
-            {
-                string captureMethod = "print_window";
-                bool printed;
-                using (var g = Graphics.FromImage(raw))
-                {
-                    IntPtr hdc = g.GetHdc();
-                    try { printed = Native.PrintWindow(hwnd, hdc, Native.PW_RENDERFULLCONTENT); }
-                    finally { g.ReleaseHdc(hdc); }
-                }
-
-                if (!printed || IsBlackFrame(raw))
-                {
-                    if (!Native.IsWindow(hwnd)) return Err("Window closed during screenshot");
-                    if (Native.IsIconic(hwnd)) return Err("Window minimized during screenshot");
-                    Native.RECT visBounds;
-                    if (!Native.GetVisibleWindowRect(hwnd, out visBounds)) return Err("Cannot read window bounds");
-                    var gate = CheckDesktopGate(hwnd, visBounds, true);
-                    if (gate != null)
-                        return GateRefusal("PrintWindow returned black/failed; BitBlt fallback (would capture another window)", gate, false, false);
-                    if (!CopyDesktopPixels(raw, rc, visBounds)) return Err("PrintWindow produced no usable image and BitBlt failed");
-                    captureMethod = "bitblt_fallback";
-                }
-                // PrintWindow draws at the window's physical size, top-left. On a monitor whose DPI differs from the
-                // system DPI this system-aware worker's rect is scaled, so stretch the drawn part over the whole
-                // frame: screenshot pixels then map through `scale` to the same screen points clicks use.
-                int srcW = w, srcH = h;
-                if (captureMethod == "print_window") PrintedSize(hwnd, raw, ref srcW, ref srcH);
-
+                if (shot == null) return error;
+                var meta = shot.MetaFor(maxDim);
                 var result = new Dictionary<string, object>
                 {
-                    { "ok", true }, { "orig_width", w }, { "orig_height", h }, { "width", tw }, { "height", th },
+                    { "ok", true }, { "orig_width", shot.Width }, { "orig_height", shot.Height },
+                    { "width", shot.Scaled(shot.Width, meta) }, { "height", shot.Scaled(shot.Height, meta) },
                     { "scale", meta.Scale }, { "client_offset_x", meta.ClientOffsetX },
-                    { "client_offset_y", meta.ClientOffsetY }, { "capture_method", captureMethod }
+                    { "client_offset_y", meta.ClientOffsetY }, { "capture_method", shot.Method }
                 };
-
-                Bitmap finalBmp = raw;
+                Bitmap finalBmp = shot.Render(meta, InterpolationMode.HighQualityBicubic);
                 try
                 {
-                    if (meta.Scale < 1.0 || srcW != w || srcH != h)
-                    {
-                        finalBmp = new Bitmap(tw, th, PixelFormat.Format32bppRgb);
-                        using (var g = Graphics.FromImage(finalBmp))
-                        {
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.DrawImage(raw, new Rectangle(0, 0, tw, th), new Rectangle(0, 0, srcW, srcH), GraphicsUnit.Pixel);
-                        }
-                    }
                     if (!string.IsNullOrWhiteSpace(outFile))
                     {
                         string dir = Path.GetDirectoryName(outFile);
@@ -5664,11 +5623,239 @@ namespace FastWinCua
                 }
                 finally
                 {
-                    if (!ReferenceEquals(finalBmp, raw)) finalBmp.Dispose();
+                    if (!ReferenceEquals(finalBmp, shot.Raw)) finalBmp.Dispose();
                 }
                 ScreenshotByHwnd[hwndVal] = meta;
                 return result;
             }
+        }
+
+        // One full-size capture of a window plus what maps its pixels to the screen.
+        private sealed class Shot : IDisposable
+        {
+            public Bitmap Raw;
+            public Native.RECT Rect;
+            public int OffsetX, OffsetY; // client origin inside the window
+            public int SrcW, SrcH;       // the part of Raw that was drawn (see PrintedSize)
+            public string Method;
+            public int Width { get { return Rect.Right - Rect.Left; } }
+            public int Height { get { return Rect.Bottom - Rect.Top; } }
+
+            public ScreenshotMeta MetaFor(int maxDim)
+            {
+                return new ScreenshotMeta
+                {
+                    Scale = Math.Min(1.0, (double)maxDim / Math.Max(Width, Height)), MaxDim = maxDim,
+                    ClientOffsetX = OffsetX, ClientOffsetY = OffsetY, WindowRect = Rect
+                };
+            }
+
+            public int Scaled(int px, ScreenshotMeta meta) { return Math.Max(1, (int)Math.Round(px * meta.Scale)); }
+
+            // Raw itself when nothing needs resizing, else a new bitmap the caller disposes.
+            public Bitmap Render(ScreenshotMeta meta, InterpolationMode mode)
+            {
+                if (meta.Scale >= 1.0 && SrcW == Width && SrcH == Height) return Raw;
+                int tw = Scaled(Width, meta), th = Scaled(Height, meta);
+                var bmp = new Bitmap(tw, th, PixelFormat.Format32bppRgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = mode;
+                    g.DrawImage(Raw, new Rectangle(0, 0, tw, th), new Rectangle(0, 0, SrcW, SrcH), GraphicsUnit.Pixel);
+                }
+                return bmp;
+            }
+
+            public void Dispose() { if (Raw != null) Raw.Dispose(); }
+        }
+
+        private static Shot CaptureShot(IntPtr hwnd, string what, out Dictionary<string, object> error)
+        {
+            error = null;
+            if (!Native.IsWindow(hwnd)) { error = Err("Invalid or closed hwnd"); return null; }
+            if (Native.IsIconic(hwnd)) { error = Err("Window is minimized; restore before screenshot"); return null; }
+            Native.RECT rc;
+            if (!Native.GetWindowRect(hwnd, out rc)) { error = Err("Cannot read window bounds"); return null; }
+            int w = rc.Right - rc.Left;
+            int h = rc.Bottom - rc.Top;
+            if (w <= 0 || h <= 0) { error = Err("Window has empty bounds"); return null; }
+            var origin = new Native.POINT();
+            if (!Native.ClientToScreen(hwnd, ref origin)) { error = Err("Cannot read window client origin"); return null; }
+            if (Native.IsHungAppWindow(hwnd)) { error = NotResponding(hwnd, what); return null; }
+
+            // GDI draws RGB pixels and can leave their alpha bytes unset.
+            var shot = new Shot
+            {
+                Raw = new Bitmap(w, h, PixelFormat.Format32bppRgb), Rect = rc, OffsetX = origin.X - rc.Left,
+                OffsetY = origin.Y - rc.Top, SrcW = w, SrcH = h, Method = "print_window"
+            };
+            bool keep = false;
+            try
+            {
+                bool printed;
+                using (var g = Graphics.FromImage(shot.Raw))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    try { printed = Native.PrintWindow(hwnd, hdc, Native.PW_RENDERFULLCONTENT); }
+                    finally { g.ReleaseHdc(hdc); }
+                }
+                if (!printed || IsBlackFrame(shot.Raw))
+                {
+                    if (!Native.IsWindow(hwnd)) { error = Err("Window closed during screenshot"); return null; }
+                    if (Native.IsIconic(hwnd)) { error = Err("Window minimized during screenshot"); return null; }
+                    Native.RECT visBounds;
+                    if (!Native.GetVisibleWindowRect(hwnd, out visBounds)) { error = Err("Cannot read window bounds"); return null; }
+                    var gate = CheckDesktopGate(hwnd, visBounds, true);
+                    if (gate != null)
+                    {
+                        error = GateRefusal("PrintWindow returned black/failed; BitBlt fallback (would capture another window)", gate, false, false);
+                        return null;
+                    }
+                    if (!CopyDesktopPixels(shot.Raw, rc, visBounds)) { error = Err("PrintWindow produced no usable image and BitBlt failed"); return null; }
+                    shot.Method = "bitblt_fallback";
+                }
+                // PrintWindow draws at the window's physical size, top-left. On a monitor whose DPI differs from the
+                // system DPI this system-aware worker's rect is scaled, so stretch the drawn part over the whole
+                // frame: screenshot pixels then map through `scale` to the same screen points clicks use.
+                else PrintedSize(hwnd, shot.Raw, ref shot.SrcW, ref shot.SrcH);
+                keep = true;
+                return shot;
+            }
+            finally { if (!keep) shot.Dispose(); }
+        }
+
+        // ---- win_act's after picture ----
+        // A small JPEG of the window once it has stopped repainting, so the agent sees its action's result in the same
+        // reply. It runs on a background thread so it can share the time the UIA diff takes anyway.
+        private const int AfterImageDim = 768;      // first picture of a window; later ones reuse that window's last size
+        private const long AfterImageQuality = 80;
+        private const int AfterSettlePollMs = 30;
+        private const int AfterSettleMaxMs = 150;   // an app that never holds still (a game) gets its latest frame
+        private const int AfterImageWaitMs = 1500;
+        private static readonly ConcurrentDictionary<long, byte> _afterCapturing = new ConcurrentDictionary<long, byte>();
+
+        private sealed class AfterImage
+        {
+            public long Hwnd;
+            public ScreenshotMeta Meta;
+            public Dictionary<string, object> Result;
+        }
+
+        private static Task<AfterImage> StartAfterImage(Dictionary<string, object> p)
+        {
+            IntPtr hwnd = new IntPtr(GetLong(p, "hwnd", 0));
+            var gone = CheckWindowGone(p);
+            if (gone != null) return Task.FromResult(new AfterImage { Result = gone });
+            long key = hwnd.ToInt64();
+            // A capture that outlived its wait keeps its bitmap until PrintWindow returns: never pile up more.
+            if (!_afterCapturing.TryAdd(key, 0)) return Task.FromResult(new AfterImage { Result = ErrCode("capture_busy", "an earlier capture of this window has not returned") });
+            return Task.Run(() =>
+            {
+                try { return TakeAfterImage(hwnd); }
+                catch (Exception ex) { return new AfterImage { Result = Err(ex.Message) }; }
+                finally { byte ignored; _afterCapturing.TryRemove(key, out ignored); }
+            });
+        }
+
+        // A modal dialog (its owner is disabled) is a separate window the owner's capture does not show, and the only
+        // thing the agent can act on next: picture that instead.
+        private static IntPtr ModalOrSelf(IntPtr hwnd)
+        {
+            if (!Native.IsWindow(hwnd) || Native.IsWindowEnabled(hwnd)) return hwnd;
+            IntPtr popup = Native.GetWindow(hwnd, Native.GW_ENABLEDPOPUP);
+            return popup != IntPtr.Zero && Native.IsWindowVisible(popup) && !Native.IsCloaked(popup) ? popup : hwnd;
+        }
+
+        private static AfterImage TakeAfterImage(IntPtr parent)
+        {
+            var sw = Stopwatch.StartNew();
+            Dictionary<string, object> error;
+            IntPtr hwnd = ModalOrSelf(parent);
+            Shot shot = CaptureShot(hwnd, "after picture", out error);
+            if (shot == null) return new AfterImage { Result = error };
+            bool animating = false;
+            try
+            {
+                // Two captures AfterSettlePollMs apart that differ by no more than small regions = done painting.
+                PixelFrame prev = Downsample(shot.Raw);
+                for (;;)
+                {
+                    Thread.Sleep(AfterSettlePollMs);
+                    IntPtr now = ModalOrSelf(parent); // a dialog can open (or close) while the window settles
+                    bool switched = now != hwnd;
+                    Shot next = CaptureShot(now, "after picture", out error);
+                    if (next == null)
+                    {
+                        if (!switched) break; // closed or hung meanwhile: the frame in hand is the last good one
+                        if (sw.ElapsedMilliseconds >= AfterSettleMaxMs) return new AfterImage { Result = error };
+                        continue; // a dialog that has not drawn itself yet
+                    }
+                    hwnd = now;
+                    shot.Dispose();
+                    shot = next;
+                    PixelFrame cur = Downsample(shot.Raw);
+                    if (!switched && !DiffFrames(prev, cur, null).Large) break;
+                    if (sw.ElapsedMilliseconds >= AfterSettleMaxMs) { animating = true; break; }
+                    prev = cur;
+                }
+                ScreenshotMeta last;
+                var meta = shot.MetaFor(ScreenshotByHwnd.TryGetValue(hwnd.ToInt64(), out last) ? last.MaxDim : AfterImageDim);
+                var image = new Dictionary<string, object>
+                {
+                    { "ok", true }, { "width", shot.Scaled(shot.Width, meta) }, { "height", shot.Scaled(shot.Height, meta) },
+                    { "scale", Math.Round(meta.Scale, 4) }
+                };
+                if (hwnd != parent) { image["dialog_hwnd"] = hwnd.ToInt64(); image["title"] = TitleOf(hwnd); }
+                if (animating) image["still_changing"] = true;
+                // Same size asked for, so only a resized window changes the scale: older coordinates would now miss.
+                if (last != null && Math.Abs(last.Scale - meta.Scale) > 1e-6)
+                    image["scale_changed"] = "the window was resized: coordinates from earlier pictures are no longer valid";
+                Bitmap bmp = shot.Render(meta, InterpolationMode.Bilinear);
+                try { image["base64"] = Convert.ToBase64String(JpegBytes(bmp, AfterImageQuality)); }
+                finally { if (!ReferenceEquals(bmp, shot.Raw)) bmp.Dispose(); }
+                AddT(image, "image", sw.Elapsed.TotalMilliseconds);
+                return new AfterImage { Hwnd = hwnd.ToInt64(), Meta = meta, Result = image };
+            }
+            finally { shot.Dispose(); }
+        }
+
+        private static byte[] JpegBytes(Bitmap bmp, long quality)
+        {
+            ImageCodecInfo codec = null;
+            foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.FormatID == ImageFormat.Jpeg.Guid) codec = c;
+            using (var ms = new MemoryStream())
+            using (var ep = new EncoderParameters(1))
+            {
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                bmp.Save(ms, codec, ep);
+                return ms.ToArray();
+            }
+        }
+
+        // Command thread: the coordinate frame changes only when the picture is really delivered.
+        private static Dictionary<string, object> FinishAfterImage(Task<AfterImage> task)
+        {
+            if (!task.Wait(AfterImageWaitMs)) return ErrCode("capture_timeout", "the window did not draw itself within " + AfterImageWaitMs + "ms");
+            var shot = task.Result;
+            if (shot.Meta != null) ScreenshotByHwnd[shot.Hwnd] = shot.Meta;
+            return shot.Result;
+        }
+
+        private static Dictionary<string, object> TreeWithAfterImage(Dictionary<string, object> p)
+        {
+            var task = StartAfterImage(p);
+            var tree = HandleGetTree(p);
+            var waitSw = Stopwatch.StartNew();
+            var image = FinishAfterImage(task);
+            AddT(tree, "image_wait", waitSw.Elapsed.TotalMilliseconds);
+            object t, ms;
+            if (image.TryGetValue("_t", out t))
+            {
+                image.Remove("_t");
+                if (((Dictionary<string, object>)t).TryGetValue("image", out ms)) AddT(tree, "image", Convert.ToDouble(ms));
+            }
+            tree["image"] = image;
+            return tree;
         }
 
         // The size PrintWindow drew at: the physical window size when it is smaller than the bitmap and everything
