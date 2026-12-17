@@ -421,12 +421,12 @@ export function winStepCall(s, hwnd, expectPid, verify) {
   return ["act", { ...s, hwnd, expect_pid: expectPid, verify: verify !== false && s?.verify !== false }];
 }
 
-// Pointer steps aimed at a picture rather than a UIA row: the agent is working by sight.
+// Pointer steps aimed at a point rather than a UIA row (x and y win over a token): the agent is working by sight.
 const COORD_ACTIONS = new Set(["click_bg", "double_click_bg", "right_click_bg", "scroll_bg"]);
 export function isVisualStep(s) {
   const a = String(s?.action || "").toLowerCase();
   if (a === "drag_bg" || s?.coord_space === "screenshot") return true;
-  return COORD_ACTIONS.has(a) && !s?.token && s?.x !== undefined && s?.x !== null;
+  return COORD_ACTIONS.has(a) && (s.x ?? null) !== null && (s.y ?? null) !== null;
 }
 
 // Should this win_act reply carry an after picture? observe_image decides when given. Otherwise only when the text
@@ -701,9 +701,9 @@ async function dispatchTool(name, args = {}, ctx = {}) {
         }
         const resolvedArgs = resolveBatchValue(item.args || {}, out);
         // win_act leaves its automatic after picture to the next call when that is a win_act that will show the window.
-        const next = calls[i + 1];
-        const nextShows = next?.tool === "win_act" && wantsAfterImage({ ...next.args, results: next.args?.steps, carried: true });
-        const seenNext = (hwnd) => nextShows && Number(resolveBatchValue(next.args?.hwnd, out)) === hwnd;
+        const next = calls[i + 1]?.tool === "win_act" ? resolveBatchValue(calls[i + 1].args || {}, out) : {};
+        const nextShows = Array.isArray(next.steps) && wantsAfterImage({ ...next, results: next.steps, carried: true });
+        const seenNext = (hwnd) => nextShows && Number(next.hwnd) === hwnd;
         const r = await dispatchTool(item.tool, resolvedArgs, { ...ctx, carriedImages, seenNext });
         out.push({ tool: item.tool, result: r });
         if (r?.ok === false) {

@@ -224,6 +224,7 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
     assert.equal(want({ steps: draw, results: [seen("changed", "uia")] }), true, "Paint reports strokes as uia changes");
     assert.equal(want({ steps: [{ action: "click_bg", x: 5, y: 5 }], results: [{ ok: true }] }), true, "a coordinate click is visual even unverified");
     assert.equal(want({ steps: [{ action: "click_bg", token: "s1:4" }], results: [seen("changed", "uia")] }), false);
+    assert.equal(want({ steps: [{ action: "click_bg", token: "s1:4", x: 5, y: 5 }], results: [{ ok: true }] }), true, "x and y win over the token");
     assert.equal(want({ observe_image: false, steps: draw, results: [seen("changed", "pixels")] }), false);
     assert.equal(want({ observe_image: true, steps: uia, results: [seen("changed", "uia")] }), true);
     assert.equal(want({ steps: draw, results: [{ ok: false, code: "user_active", error: "x" }] }), false, "a gate refusal changed nothing");
@@ -506,8 +507,8 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
     assert.deepEqual(decide({ hwnd: 111, pid: 7 }, true), [false, "owned_by_agent", "A1"], "allow_user_window does not override another agent");
     assert.deepEqual(decide({ hwnd: 112, pid: 7, root: 111, root_pid: 7 }), [false, "owned_by_agent", "A1"], "dialog of another agent's window");
     // Windows Forms dialogs are their own root: the owner links decide, past an unregistered hidden owner (90) too.
-    assert.deepEqual(decide({ hwnd: 12, pid: 7, owners: [{ hwnd: 10, pid: 7 }, { hwnd: 90, pid: 7 }] }), [true, "dialog", null], "owner-linked dialog of self");
-    assert.deepEqual(decide({ hwnd: 112, pid: 7, owners: [{ hwnd: 111, pid: 7 }, { hwnd: 90, pid: 7 }] }, true), [false, "owned_by_agent", "A1"], "owner-linked dialog of another agent");
+    assert.deepEqual(decide({ hwnd: 12, pid: 7, owners: [{ hwnd: 90, pid: 7 }, { hwnd: 10, pid: 7 }] }), [true, "dialog", null], "owner-linked dialog of self");
+    assert.deepEqual(decide({ hwnd: 112, pid: 7, owners: [{ hwnd: 90, pid: 7 }, { hwnd: 111, pid: 7 }] }, true), [false, "owned_by_agent", "A1"], "owner-linked dialog of another agent");
     assert.deepEqual(decide({ hwnd: 111, pid: 7, owners: [{ hwnd: 10, pid: 7 }] }), [false, "owned_by_agent", "A1"], "another agent's own window, even if ours owns it");
     assert.deepEqual(decide({ hwnd: 112, pid: 8, owners: [{ hwnd: 111, pid: 7 }] }, true), [false, "owned_by_agent", "A1"], "another agent's window owns it from another process");
     assert.deepEqual(decide({ hwnd: 12, pid: 8, owners: [{ hwnd: 10, pid: 7 }] }), [false, "not_owned", null], "ours owns it from another process: not ours");

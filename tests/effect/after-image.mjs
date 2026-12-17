@@ -65,7 +65,7 @@ try {
   r = await S.call("run_batch", { calls: [{ tool: "win_act", args: { hwnd, steps: [click({ x: 400, y: 10 })] } }, { tool: "win_screenshot", args: { hwnd, out_file: tmp + ".png" } }] });
   const t2 = findTarget(r);
   if (t2) await S.call("win_act", { hwnd, steps: [click(t2)] });
-  check("after a screenshot saved to a file, a click from the picture still hits", r.images === 1 && (await score(S, hwnd))[0] === 5, { target: t2 });
+  check("after a screenshot saved to a file, a click from the picture still hits", r.res.ok && r.images === 1 && (await score(S, hwnd))[0] === 5, { target: t2 });
   fs.rmSync(tmp + ".png", { force: true });
 
   // 3. After a win_screenshot the pictures keep that size, so coordinates from either one stay right.
@@ -91,7 +91,6 @@ try {
   check("observe_image:true works on a step that changes nothing, without the UIA diff", r.res.ok && r.images === 1, { image: r.res.image });
   r = await S.call("run_batch", { calls: [1, 2, 3].map(() => ({ tool: "win_act", args: { hwnd, steps: [click({ x: 300, y: 300 })] } })) });
   check("run_batch sends one picture, from its last look at the window", r.res.ok && r.images === 1 && Boolean(r.res.results[2].result.image) && !r.res.results[0].result.image, { images: r.images });
-
 
   // 6. A modal dialog is its own window: the picture shows it, and its coordinates click into it.
   r = await S.call("win_act", { hwnd, steps: [{ action: "right_click_bg", x: 300, y: 300, coord_space: "screenshot" }] });
