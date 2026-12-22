@@ -98,6 +98,7 @@ In apps you can only work by looking (Paint, games, canvases), `win_act` returns
 - **When it is sent:** a step used coordinates or a drag, a change was visible only in pixels, or a step seemed to do nothing. Apps that describe their controls well get text only. `observe_image: true` or `false` overrides this for one call.
 - **Size:** 768 px on the long side, or the size of the last `win_screenshot` of that window (which in turn keeps that size unless `max_dim` says otherwise), so coordinates from either picture stay right while the window keeps its size (`scale_changed` warns when it did not).
 - **Timing:** it is taken once the window stops repainting, or after about 150 ms if it never does (`still_changing: true`).
+- **Pauses:** a step's `delay_ms` is a maximum. If the step changed the window, the pause ends once the window is still; a step with no visible change gets the full pause.
 - **Dialogs:** if a modal dialog opened, the picture shows the dialog and `dialog_hwnd` is the window to act on.
 - **`run_batch`:** back-to-back `win_act` calls on one window share one picture, from the last of them.
 
@@ -139,7 +140,7 @@ This tool lets an AI agent click and type on your computer. Run it only with age
 
 ## Optional: Cua Driver companion
 
-`cua-driver-mcp-proxy.mjs` is a second MCP server that wraps [Cua Driver](https://github.com/trycua/cua) (MIT, installed separately). It adds `fast_web_open`, which opens pages in your own logged-in Edge when you ask for that, and trims Cua Driver's tool list to fit clients with small tool budgets. Register it the same way as above with `cua-driver-mcp-proxy.mjs` as the script. If Cua Driver is not in its default install folder, set `CUA_DRIVER_EXE`. This project is not affiliated with Cua AI, Inc.
+`cua-driver-mcp-proxy.mjs` is a second MCP server that wraps [Cua Driver](https://github.com/trycua/cua) (MIT, installed separately). It adds `fast_web_open`, which opens pages in your own logged-in Edge when you ask for that (Edge must already be open, and it only reads or closes a window with a single tab), and trims Cua Driver's tool list to fit clients with small tool budgets. Register it the same way as above with `cua-driver-mcp-proxy.mjs` as the script. If Cua Driver is not in its default install folder, set `CUA_DRIVER_EXE`. This project is not affiliated with Cua AI, Inc.
 
 Its optional `use_jev` page triage calls the paid TypeSafe Jev API and is off unless you set `TYPESAFE_API_KEY` and ask for it per call. Local triage is the default and free.
 
@@ -150,6 +151,8 @@ node scripts\verify-proxy.mjs          # no GUI: schemas, privacy rules, worker 
 node scripts\live-smoke.mjs            # opens real windows (Notepad, Calculator, a browser)
 node tests\live-gapfix-native.mjs      # effect checks, hung apps, refusals, monitor placement
 node tests\effect\after-image.mjs      # win_act's after picture (run tests\fixtures\build.ps1 first)
+node tests\effect\pause.mjs            # delay_ms ending early (same fixtures)
+node scripts\live-smoke-a.mjs          # the Cua Driver proxy, in a throwaway Edge profile
 ```
 
 The live tests open windows on your screen, so run them when you are not using the PC.

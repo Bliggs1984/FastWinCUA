@@ -35,7 +35,7 @@ const SERVER_INSTRUCTIONS = [
   "FastWinCUA: DEFAULT fast computer use on this PC. Background Windows UIA + an isolated, signed-out browser over CDP. $0.",
   `- ${PLACEMENT_HINT} Results report focus_changed; it should be false.`,
   "- DESKTOP APP: `win_open({app:'notepad'})` returns hwnd + stable UIA rows `[N]`. Act with `win_act({hwnd, steps:[{action:'invoke', token:'s3:12'}]})` (supports invoke, set_value, toggle, select, expand, collapse, set_range, click_bg, double_click_bg, right_click_bg, type_bg, key_bg, scroll_bg, menu, wait_for, wait_stable, set_frame, close). For visual apps use `win_screenshot` once, then steps with `coord_space:'screenshot'`: `win_act` replies with an after picture whenever steps used picture coordinates or the UI tree can't show the result. Take the next coordinates from that picture; don't call `win_screenshot` again.",
-  "- Every input step reports `effect` (changed/no_change/unknown); `suspected_noop:true` means a step showed no visible change (app still loading? wrong spot?): look before repeating it. Refusals carry `code`, `covering` windows and `next` fixes (a clear `set_frame` rect, `raise:true`). A burst left-click hands focus back, which can close a menu/dropdown it opened: open those with invoke/expand/menu.",
+  "- Every input step reports `effect` (changed/no_change/unknown); `suspected_noop:true` means a step showed no visible change (app still loading? wrong spot?): look before repeating it. Refusals carry `code`, `covering` windows and `next` fixes (a clear `set_frame` rect, `raise:true`). A burst left-click hands focus back, which can close a menu/dropdown it opened: open those with invoke/expand/menu. `delay_ms` is a maximum: after a step that visibly worked it ends once the window is still. To wait for something slower (a load, a server), use `wait_for`.",
   "- WEB PAGE: `web_open({url, include_elements:true})` opens & returns text + interactive elements (`ref:'w1:3'`) in ONE call. Act with `web_act({steps:[{action:'type', ref:'w1:3', text:'x'}, {action:'press', key:'Enter'}]})` (returns compact `observed` state by default; supports click, double_click, right_click, hover, drag, type, press with Ctrl/Shift/Alt chords, select, upload, scroll, dialog, wait_for, navigate, back, forward, reload). Use `web_read({include_screenshot:true})` for visual/canvas pages.",
   "- The isolated browser is NOT logged in to anything. If the user says to use their open/logged-in browser, use cua-driver `fast_web_open` instead.",
   "- MULTI-STEP: `run_batch({calls:[{tool:'win_open', args:{app:'calc'}}, {tool:'win_act', args:{hwnd:'$0.hwnd', steps:[...]}}]})` chains win_*/web_* tools in ONE call with `$0.field` piping.",
@@ -73,7 +73,7 @@ const WIN_STEP = {
     menu_path: { type: "array", items: { type: "string" }, description: "Menu path (any app), e.g. ['File','Save']" },
     query: { type: "string", description: "wait_for UIA substring (`a|b`)" },
     timeout_ms: { type: "integer", description: "wait_for/wait_stable ms (max 8000)" },
-    delay_ms: { type: "integer", description: "Pause after step (max 2000)" },
+    delay_ms: { type: "integer", description: "Max pause, ends once still" },
   },
 };
 
@@ -444,6 +444,46 @@ export function wantsAfterImage({ observe_image, steps = [], results = [], carri
   return ran.some(isVisualStep) || results.some((r) => r?.effect === "no_change" || (r?.effect === "changed" && r.effect_evidence === "pixels"));
 }
 
+// A step's delay_ms is a maximum. After a step that visibly worked, the worker's `settle` watches the window and ends
+// the pause once nothing moves. In every other case (nothing seen to change, no check, a window that cannot be
+// watched, an older worker) the full pause runs, as asked. Returns { delay, delay_asked } in ms for the perf log.
+const SETTLE_MIN_MS = 200; // below this a quiet spell (150 ms) saves nothing
+export async function pauseAfter({ worker, sleep: wait, hwnd, result, delayMs, now = () => performance.now() }) {
+  const asked = Math.min(2000, Math.max(0, Number(delayMs) || 0));
+  const t0 = now();
+  let quiet = false;
+  if (asked > SETTLE_MIN_MS && result?.effect === "changed" && worker.has("settle")) {
+    const s = await worker.call("settle", { hwnd, max_ms: asked }, asked + 3000, { soft: true }).catch(() => null);
+    quiet = s?.quiet === true;
+  }
+  const left = asked - (now() - t0);
+  if (!quiet && left > 0) await wait(left);
+  return { delay: r2(now() - t0), delay_asked: asked };
+}
+
+// Why a call failed, for the perf log: the code and a short message of the innermost failure. Quoted text, queries,
+// links and paths are dropped, so nothing an agent typed or read is written to disk.
+export function failureReason(res) {
+  if (!res || res.ok !== false) return {};
+  const inner = Array.isArray(res.results) ? res.results.at(-1) : null;
+  const nested = inner?.result?.ok === false ? failureReason(inner.result) : null; // run_batch
+  const step = inner?.ok === false && inner.action ? inner.action : undefined;
+  const error = String(res.error || "")
+    .replace(/((?:query|title|text|label)[^:]{0,20}:).*$/is, "$1 …")
+    .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, "…")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/\b[a-z]:[\\/].*$/i, "<path>")
+    .replace(/\s+/g, " ")
+    .slice(0, 160);
+  return {
+    ...(res.code ? { code: res.code } : {}),
+    ...(error ? { error } : {}),
+    ...(res.failed_step ? { failed_step: res.failed_step } : {}),
+    ...(step ? { action: step } : {}),
+    ...(nested ? { failed_tool: inner.tool, ...nested } : {}),
+  };
+}
+
 async function handleWinAct(args, ctx = {}) {
   const t0 = performance.now();
   const { steps = [], observe_diff = true, observe_query = "", allow_user_window = false, verify = true, observe_image } = args || {};
@@ -559,12 +599,7 @@ async function handleWinAct(args, ctx = {}) {
         elapsed_ms: elapsed(),
       });
     }
-    if (s.delay_ms) {
-      const d = Math.min(2000, Math.max(0, Number(s.delay_ms)));
-      const td = performance.now();
-      await sleep(d);
-      stepTiming.delay = r2(performance.now() - td);
-    }
+    if (s.delay_ms) Object.assign(stepTiming, await pauseAfter({ worker: winWorker, sleep, hwnd, result: r, delayMs: s.delay_ms }));
   }
 
   // With a picture wanted, the worker takes it while it reads the tree, so it adds little to the call.
@@ -845,7 +880,7 @@ async function handleToolCall(msg) {
     const { cleaned, images } = extractImages(name, res);
     const text = JSON.stringify(cleaned);
     const steps = collectTiming(name, res);
-    logPerf({ tool: name, ok: !isErr, ms: Math.round(performance.now() - t0), resBytes: Buffer.byteLength(text, "utf8"), images: images.length || undefined, ...(steps ? { steps } : {}) });
+    logPerf({ tool: name, ok: !isErr, ms: Math.round(performance.now() - t0), resBytes: Buffer.byteLength(text, "utf8"), images: images.length || undefined, ...failureReason(res), ...(steps ? { steps } : {}) });
 
     send({
       jsonrpc: "2.0",
@@ -857,7 +892,7 @@ async function handleToolCall(msg) {
     });
   } catch (err) {
     if (msg.id !== undefined) cancelledIds.delete(msg.id);
-    logPerf({ tool: name, ok: false, ms: Math.round(performance.now() - t0), error: err.message });
+    logPerf({ tool: name, ms: Math.round(performance.now() - t0), ok: false, ...failureReason({ ok: false, error: err.message }) });
     send({
       jsonrpc: "2.0",
       id: msg.id,

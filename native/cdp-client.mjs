@@ -505,6 +505,7 @@ export class IsolatedBrowser {
       "--disable-backgrounding-occluded-windows",
       "--disable-smooth-scrolling", // wheel scrolls land at once, so the read after a scroll sees the final position
       "--mute-audio",
+      "--disk-cache-size=52428800", // 50 MB: the profile lives in this folder and its page cache had grown to 250 MB
       // No startup window: a window shown at launch takes keyboard focus even with SW_SHOWNOACTIVATE or
       // minimized (measured). Each session instead opens its own window via CDP with background:true,
       // which measured zero focus change.

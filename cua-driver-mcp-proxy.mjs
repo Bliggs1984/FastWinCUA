@@ -53,6 +53,12 @@ const TARGET_EXE =
 const EDGE_EXE =
   process.env.CUA_EDGE_EXE ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+// The profile folder fast_web_open works in: the user's own. Tests set CUA_EDGE_USER_DATA to a throwaway folder, so
+// they never touch the user's browser.
+const EDGE_USER_DATA_OVERRIDE = process.env.CUA_EDGE_USER_DATA || "";
+const EDGE_USER_DATA =
+  EDGE_USER_DATA_OVERRIDE ||
+  path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Microsoft", "Edge", "User Data");
 const NATIVE_WIN_EXE = path.join(__dirname, "native", "fastwincua-win.exe");
 const PROFILE = (process.env.CUA_PROXY_PROFILE || "compact").toLowerCase();
 const PERF_LOG_PATH = path.join(__dirname, "logs", "perf.jsonl");
@@ -77,6 +83,15 @@ function logPerf(entry) {
   } catch {
     // Logging is best-effort.
   }
+}
+
+// The machine-readable code of a failed tool result, for the perf log. Only the code: driver messages can quote what
+// was on the screen, and that must not be written to disk.
+function failureCode(result) {
+  if (!result?.isError) return {};
+  let code = result.structuredContent?.code;
+  if (!code) try { const r = JSON.parse(result.content?.[0]?.text || "{}"); code = r.code || r.page_state; } catch {}
+  return { code: typeof code === "string" && /^[\w.-]{1,60}$/.test(code) ? code : "uncoded" };
 }
 
 // Allow-list `_meta` keys forwarded to internal driver calls (strip `progressToken`!).
@@ -382,7 +397,23 @@ function findTokenByPattern(uiaRes, regex) {
   return null;
 }
 
+// Tabs in a browser window, or null when they cannot be counted for certain.
+async function countTabs(windowId) {
+  const r = await nativeWorker.probe("browser_tabs", { hwnd: windowId }, 2500);
+  return r?.ok && Number.isInteger(r.tabs) ? r.tabs : null;
+}
+
+// The windows of the Edge running on the user's profile. Other Edge processes (FastWinCUA's isolated browser) have
+// their own pid. Returns { pid, windows }: pid 0 = that Edge is not running, null = unknown.
+async function userEdge(allEdgeWindows) {
+  const r = await nativeWorker.probe("browser_pid", { user_data_dir: EDGE_USER_DATA }, 1500);
+  const pid = r?.ok ? r.pid : null;
+  return { pid, windows: pid ? allEdgeWindows.filter((w) => w.pid === pid && !isBrowserPopup(w)) : [] };
+}
+
 // Close a proxy-owned window and verify it is gone. Returns true only when verified closed.
+// Closing a window closes every tab in it, so it must hold exactly one: the user may have moved tabs into it, and
+// Edge can restore or open the user's tabs there. More tabs, or a count we cannot be sure of = left open.
 // First re-checks that this exact window_id still exists under the SAME pid it was claimed with
 // (an HWND can be reused by another process); if not, it does nothing and returns false.
 async function closeWindowBg(pid, windowId, callOpts, session, verifyMs = 1000) {
@@ -390,6 +421,7 @@ async function closeWindowBg(pid, windowId, callOpts, session, verifyMs = 1000) 
   if (!pre || pre.isError) return false;
   const still = extractWindows(pre).find((w) => w.window_id === windowId);
   if (!still || still.pid !== pid) return false;
+  if ((await countTabs(windowId)) !== 1) return false;
   const st = await callDriverTool(
     "get_window_state",
     { pid, window_id: windowId, include_screenshot: false, query: "Close", max_elements: 20, max_depth: 5, ...(session ? { session } : {}) },
@@ -458,6 +490,23 @@ async function handleFastWebOpen(args, meta, signal) {
     }
     const existingWins = extractWindows(beforeRes);
     const beforeIds = new Set(existingWins.map((w) => w.window_id));
+    // Starting Edge with no window open brings the user's last tabs back into the window it opens, so there would be
+    // no window of our own to read or close. This tool is for a browser the user already has open.
+    const edge = await userEdge(existingWins);
+    if (edge.windows.length === 0) {
+      const error = edge.pid === null
+        ? "Could not check whether the user's Edge is open, so nothing was launched."
+        : "The user's Edge has no open window. Nothing was launched: starting it would bring back their previous tabs in the same window.";
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify({
+          ok: false,
+          code: edge.pid === null ? "edge_unknown" : "edge_not_open",
+          error,
+          next: "Ask the user to open Edge, then retry. If the page needs no login, use the fastwincua web_open tool instead.",
+        }) }],
+      };
+    }
     phases.list_before_ms = Math.round(performance.now() - tList0);
 
     // Forget owned ids that no longer exist, or now belong to another pid (HWNDs can be reused).
@@ -479,6 +528,7 @@ async function handleFastWebOpen(args, meta, signal) {
     const tLaunch0 = performance.now();
     try {
       await launchWin32Bg(EDGE_EXE, [
+        ...(EDGE_USER_DATA_OVERRIDE ? [`--user-data-dir=${EDGE_USER_DATA_OVERRIDE}`] : []),
         "--new-window",
         "--disable-features=Translate",
         "--mute-audio",
@@ -553,6 +603,12 @@ async function handleFastWebOpen(args, meta, signal) {
     }
 
     if (!pid || !windowId) {
+      // Edge can open the page as a tab in a window the user already had. That window is theirs: say where it went.
+      let tabIn = null;
+      for (const w of edge.windows) {
+        const ab = await readAddressBar(w.pid, w.window_id, callOpts, session);
+        if (ab.text?.includes(marker)) { tabIn = w.window_id; break; }
+      }
       return {
         isError: true,
         content: [
@@ -560,7 +616,9 @@ async function handleFastWebOpen(args, meta, signal) {
             type: "text",
             text: JSON.stringify({
               ok: false,
-              error: "New Edge window did not appear within 4s after SW_SHOWNOACTIVATE launch.",
+              ...(tabIn
+                ? { code: "opened_as_tab", user_window_id: tabIn, error: "Edge opened the page as a tab in the user's own window instead of a new one. That window was not read, moved or closed; the new tab is still there." }
+                : { code: "no_new_window", error: "New Edge window did not appear within 4s after launch. The page may have opened as a tab in one of the user's windows." }),
               phases_ms: phases,
             }),
           },
@@ -572,13 +630,18 @@ async function handleFastWebOpen(args, meta, signal) {
     const tProof0 = performance.now();
     let markerSeen = false;
     let addressReadOk = false;
+    let focusRestored = false;
+    let tabs = null; // the window is ours only while our page is its one tab
     const proofDeadline = tProof0 + 2500;
     while (performance.now() < proofDeadline) {
       const ab = await readAddressBar(pid, windowId, callOpts, session);
       if (ab.text !== null) addressReadOk = true;
       if (ab.text !== null && ab.text.includes(marker)) {
+        // Our launch opened this window. The user's running Edge activates new windows: give focus straight back.
+        if (!markerSeen) focusRestored = await giveFocusBack(fgBefore, windowId);
         markerSeen = true;
-        break;
+        tabs = await countTabs(windowId);
+        if (tabs !== null) break;
       }
       await sleep(150, signal);
     }
@@ -604,9 +667,24 @@ async function handleFastWebOpen(args, meta, signal) {
       };
     }
 
+    if (tabs !== 1) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify({
+          ok: false,
+          code: "shared_window",
+          error: (tabs === null
+            ? `The tabs of new Edge window ${windowId} could not be counted`
+            : `New Edge window ${windowId} holds ${tabs} tabs, so some are the user's`) + ". It was NOT claimed, read or closed.",
+          candidate_window_id: windowId,
+          requested_url: url,
+          phases_ms: phases,
+        }) }],
+      };
+    }
+
     ownedEdgeWindows.set(windowId, { pid });
-    // The user's running Edge activates new windows; give focus straight back if our window took it.
-    const focusRestored = await giveFocusBack(fgBefore, windowId);
+    focusRestored = (await giveFocusBack(fgBefore, windowId)) || focusRestored; // it can also activate a moment later
 
     // Sample foreground after the window appeared (resolved later; does not block).
     const fgAfterP = getForegroundHwnd();
@@ -744,6 +822,21 @@ async function handleFastWebOpen(args, meta, signal) {
       phases.origin_bind_ms = Math.round(performance.now() - tBind0);
     }
     phases.final_url_ms = Math.round(performance.now() - tFinal0);
+    // The text came from the window's active tab. With a second tab it may be the user's page: do not return it.
+    if ((await countTabs(windowId)) !== 1) {
+      ownedEdgeWindows.delete(windowId);
+      return {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify({
+          ok: false,
+          code: "shared_window",
+          error: `Edge window ${windowId} gained another tab (or closed) while the page loaded, so its text may be the user's. Nothing was returned and the window was left as it is.`,
+          window_id: windowId,
+          requested_url: url,
+          phases_ms: phases,
+        }) }],
+      };
+    }
     if (finalUrl) recordVerifiedWebOrigin(finalUrl);
 
     const fgAfter = await fgAfterP;
@@ -1275,7 +1368,7 @@ inRl.on("line", async (line) => {
       if (!ac.signal.aborted) {
         const outObj = { jsonrpc: "2.0", id: msg.id, result };
         const resBytes = Buffer.byteLength(JSON.stringify(outObj), "utf8");
-        logPerf({ tool: msg.params.name, ok: !result.isError, ms: Math.round(performance.now() - t0), reqBytes, resBytes });
+        logPerf({ tool: msg.params.name, ok: !result.isError, ms: Math.round(performance.now() - t0), reqBytes, resBytes, ...failureCode(result) });
         sendToClient(outObj);
       }
     } catch (err) {
@@ -1388,6 +1481,7 @@ outRl.on("line", (line) => {
         ms,
         reqBytes: meta.reqBytes,
         resBytes: Buffer.byteLength(line, "utf8"),
+        ...(msg.error ? { code: String(msg.error.code) } : failureCode(msg.result)),
       });
     }
 
