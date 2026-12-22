@@ -35,7 +35,7 @@ Most of the gain comes from batching: one `win_act` call can carry a whole seque
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File C:\Tools\FastWinCUA\native\build.ps1
    ```
-   Or download `fastwincua-win.exe` from the latest [release](../../releases) and put it in the `native` folder. Releases are built from this source by GitHub Actions.
+   Or download `fastwincua-win.exe` from the latest [release](../../releases) and put it in the `native` folder. GitHub Actions builds, tests and publishes a release each time the tool changes on `main`, so the latest release matches the current source.
 3. Check it works:
    ```powershell
    node C:\Tools\FastWinCUA\scripts\verify-proxy.mjs
