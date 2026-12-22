@@ -1,19 +1,23 @@
 name: build
 
+# Every push and pull request is built and tested. A push to main that changes a file people run (see
+# .github/next-release.mjs) is then published as the next release, with the exe that was just tested.
+
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -23,15 +27,57 @@ jobs:
         run: native/fastwincua-win.exe --selftest
       - name: Verify (schemas, privacy rules, worker)
         run: node scripts/verify-proxy.mjs
+      - name: Release version rules
+        run: node .github/next-release.test.mjs
+      - name: Show the release this would publish
+        shell: bash
+        run: |
+          next=$(node .github/next-release.mjs)
+          echo "Release from main: ${next:-none, nothing people run changed}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Checksum
+        run: (Get-FileHash native/fastwincua-win.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii native/fastwincua-win.exe.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: fastwincua-win
-          path: native/fastwincua-win.exe
-      - name: Attach exe to release
-        if: startsWith(github.ref, 'refs/tags/v')
+          path: |
+            native/fastwincua-win.exe
+            native/fastwincua-win.exe.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One at a time, so two quick merges cannot pick the same version.
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: fastwincua-win
+          path: dist
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          (Get-FileHash native/fastwincua-win.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii native/fastwincua-win.exe.sha256
-          gh release create "$env:TAG" native/fastwincua-win.exe native/fastwincua-win.exe.sha256 --title "$env:TAG" --generate-notes
+          # An older commit (a re-run, or main moved on meanwhile) must never become the latest release.
+          if [ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; the run for its newest commit publishes."
+            exit 0
+          fi
+          version=$(node .github/next-release.mjs)
+          if [ -z "$version" ]; then
+            echo "Nothing people run changed since the last release."
+            exit 0
+          fi
+          (cd dist && echo "$(tr -d '\r\n' < fastwincua-win.exe.sha256)  fastwincua-win.exe" | sha256sum --check)
+          gh release create "$version" dist/fastwincua-win.exe dist/fastwincua-win.exe.sha256 \
+            --target "$GITHUB_SHA" --title "$version" --generate-notes --latest
+          echo "Published $version" >> "$GITHUB_STEP_SUMMARY"
