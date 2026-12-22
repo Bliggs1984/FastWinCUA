@@ -300,6 +300,16 @@ function probeMcpServer(scriptPath, envOverrides = {}) {
   assert.equal(r.status, 0, `win-open.test.mjs failed: ${r.stdout}${r.stderr}`);
 }
 
+// 3b5. The upload guard (what a web page could talk an agent into uploading), and win_act's early-ending pause with
+// the perf log's failure reasons.
+{
+  const { spawnSync } = await import("node:child_process");
+  for (const name of ["upload-guard.test.mjs", "pause-and-log.test.mjs"]) {
+    const r = spawnSync(process.execPath, [path.resolve(__dirname, "..", "tests", name)], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+    assert.equal(r.status, 0, `${name} failed: ${r.stdout}${r.stderr}`);
+  }
+}
+
 // 3c. Worker contract (no windows touched): every reply carries the worker's own `_t.worker` stamp.
 {
   const exe = path.resolve(__dirname, "..", "native", "fastwincua-win.exe");

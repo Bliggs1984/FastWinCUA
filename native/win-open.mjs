@@ -259,6 +259,9 @@ export function createWinOpen({ worker, ownedHwnds, getAgent, sleep, clockNow, s
       max_depth,
     });
     phases.tree_ms = Math.round(clockNow() - tTree0);
+    // Our own earlier window, still closing when it was picked (close, then open again at once): forget it and
+    // launch. Each retry drops one owned window, so this ends.
+    if (!launched && !tree.ok && /closed (hwnd|during)/i.test(tree.error || "") && ownedHwnds.delete(target.hwnd)) return handleWinOpen(args);
     if (ownedByLaunch) focusRestored = (await giveFocusBack(target.hwnd)) || focusRestored;
     const fgAfter = await baselineHwnd();
     const focusChanged = fgBefore === null || fgAfter === null ? null : fgBefore !== fgAfter;

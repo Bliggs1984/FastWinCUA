@@ -18,7 +18,7 @@ const BOTTOM = { x: -1280, y: 750, width: 1050, height: 750 }; // DISPLAY2 slot 
 const rect = (p) => ({ x: p.x, y: p.y, width: p.width, height: p.height });
 
 // One scenario: the fake clock only moves when win_open sleeps, so every timeout runs instantly.
-function setup({ fg, launch, listsAfter = [], restored = true, agent = { label: "A1", park_slots: 2 }, beforeApp = [{ hwnd: OLD, pid: 50, match: "exe" }], scopeWindows }) {
+function setup({ fg, launch, listsAfter = [], restored = true, agent = { label: "A1", park_slots: 2 }, beforeApp = [{ hwnd: OLD, pid: 50, match: "exe" }], scopeWindows, tree = null }) {
   let t = 0;
   const clockNow = () => t;
   const sleep = async (ms) => { t += ms; };
@@ -37,7 +37,7 @@ function setup({ fg, launch, listsAfter = [], restored = true, agent = { label: 
     process_info: () => ({ ok: true, exists: false }),
     restore_foreground: () => { if (restored) fgNow = () => ({ hwnd: USER, pid: 1 }); return { ok: true, restored }; },
     set_frame: (p) => ({ ok: true, matched: true, bounds: rect(p), monitor: "DISPLAY2" }),
-    get_tree: (p) => ({ ok: true, title: "Notepad", snapshot_id: "s1", markdown: `[0] Window ${p.hwnd}` }),
+    get_tree: tree || ((p) => ({ ok: true, title: "Notepad", snapshot_id: "s1", markdown: `[0] Window ${p.hwnd}` })),
   });
   let launchedYet = false;
   const ownedHwnds = new Map();
@@ -99,6 +99,22 @@ await run("timeout without proof: no restore, focus_note", async () => {
   assert.equal(r.focus_changed, true);
   assert.equal(r.focus_note, "unrestored: launch ownership unproven");
   assert.ok(!s.cmds().includes("restore_foreground"));
+});
+
+await run("our own window that is still closing is not handed back: a fresh one is launched", async () => {
+  const dying = { hwnd: 700, pid: 70, match: "exe" };
+  const s = setup({
+    fg: () => ({ hwnd: USER, pid: 1 }),
+    launch: { ok: true, pid: 77, method: "create_process" },
+    beforeApp: [dying],
+    listsAfter: [[{ hwnd: 600, pid: 77, match: "exe" }]],
+    tree: (p) => (p.hwnd === 700 ? { ok: false, error: "Window closed during UIA tree read" } : { ok: true, title: "Notepad", snapshot_id: "s1", markdown: "" }),
+  });
+  s.ownedHwnds.set(700, 70);
+  const r = await s.api.handleWinOpen({ app: "notepad", watch_ms: 0 });
+  assert.deepEqual([r.ok, r.hwnd, r.launched, r.owned], [true, 600, true, true], JSON.stringify(r));
+  assert.deepEqual([...s.ownedHwnds.keys()], [600]);
+  assert.equal(s.cmds().filter((c) => c === "launch_bg").length, 1);
 });
 
 const ownedLaunch = (agent) => setup({

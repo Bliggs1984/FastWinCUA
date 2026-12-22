@@ -207,6 +207,8 @@ namespace FastWinCua
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr child);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        public static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
         [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hwnd, bool altTab);
@@ -821,11 +823,27 @@ namespace FastWinCua
                 foreach (var kv in byAlias) sb.Append("A\t").Append(kv.Key).Append('\t').Append(kv.Value ?? "").Append('\n');
                 string file = DiskPath;
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
+                string body = sb.ToString();
+                RemoveStaleTemps(file);
+                try { if (File.Exists(file) && File.ReadAllText(file) == body) return; } catch (IOException) { }
                 string tmp = file + "." + Process.GetCurrentProcess().Id + ".tmp";
-                File.WriteAllText(tmp, sb.ToString());
-                if (File.Exists(file)) File.Replace(tmp, file, null); else File.Move(tmp, file);
+                try
+                {
+                    File.WriteAllText(tmp, body);
+                    if (File.Exists(file)) File.Replace(tmp, file, null); else File.Move(tmp, file);
+                }
+                finally { File.Delete(tmp); } // another worker held the file: keep its copy, leave no temp behind
             }
             catch { }
+        }
+
+        // Temps of workers that died (or lost the swap) before cleaning up. A minute old = no writer is still using it.
+        private static void RemoveStaleTemps(string file)
+        {
+            foreach (string t in Directory.GetFiles(Path.GetDirectoryName(file), Path.GetFileName(file) + ".*.tmp"))
+            {
+                try { if (DateTime.UtcNow - File.GetLastWriteTimeUtc(t) > TimeSpan.FromMinutes(1)) File.Delete(t); } catch { }
+            }
         }
 
         public static void Start()
@@ -1668,6 +1686,15 @@ namespace FastWinCua
                             break;
                         case "after_image":
                             result = FinishAfterImage(StartAfterImage(p));
+                            break;
+                        case "settle":
+                            result = HandleSettle(p);
+                            break;
+                        case "browser_pid":
+                            result = HandleBrowserPid(p);
+                            break;
+                        case "browser_tabs":
+                            result = HandleBrowserTabs(p);
                             break;
                         case "act":
                             result = HandleAct(p);
@@ -3318,11 +3345,44 @@ namespace FastWinCua
         private const int LargeChangePx = 160;
         private const int MaxSmallClusters = 3;
 
+        private const int ProbeUiaMs = 400;
+        private static readonly Stopwatch SlowClock = Stopwatch.StartNew();
+        private static readonly SlowReads SlowUia = new SlowReads(30000);
+
+        // Windows (hwnd + title, so a new page or document is measured afresh) whose UIA read timed out lately.
+        private sealed class SlowReads
+        {
+            private readonly long _ttlMs;
+            private readonly Dictionary<string, long> _until = new Dictionary<string, long>();
+            public SlowReads(long ttlMs) { _ttlMs = ttlMs; }
+            public void Mark(string key, long now)
+            {
+                if (_until.Count >= 64) _until.Clear();
+                _until[key] = now + _ttlMs;
+            }
+            public bool IsSlow(string key, long now)
+            {
+                long until;
+                if (!_until.TryGetValue(key, out until)) return false;
+                if (now < until) return true;
+                _until.Remove(key);
+                return false;
+            }
+        }
+
         private static EffectProbe TakeProbe(IntPtr hwnd)
         {
             var probe = new EffectProbe();
             var pixTask = Task.Run(() => CapturePixels(hwnd));
-            probe.Uia = UiaSignature(hwnd, 400);
+            // A window too big to read in time would cost the full 400 ms before every step and still give nothing to
+            // compare: remember it for a while and go by windows + pixels, which is what a timed-out read left anyway.
+            string slowKey = hwnd.ToInt64() + "|" + TitleOf(hwnd);
+            if (!SlowUia.IsSlow(slowKey, SlowClock.ElapsedMilliseconds))
+            {
+                var uiaSw = Stopwatch.StartNew();
+                probe.Uia = UiaSignature(hwnd, ProbeUiaMs);
+                if (probe.Uia == null && uiaSw.ElapsedMilliseconds >= ProbeUiaMs) SlowUia.Mark(slowKey, SlowClock.ElapsedMilliseconds);
+            }
             probe.Windows = WindowsSignature(hwnd);
             probe.Pix = WaitCapture(pixTask, 700);
             return probe;
@@ -3595,6 +3655,25 @@ namespace FastWinCua
                 WindowGoneReason(T, 20, alive, h => Native.ResolvePid(10, 0), h => true, running) == null);
             add("UWP frame unresolved and the app is gone", true,
                 WindowGoneReason(T, 20, alive, h => Native.ResolvePid(10, 0), h => true, pid => false) != null);
+
+            // delay_ms: ends after a quiet spell; any movement, however small, starts the spell again.
+            Func<PixelFrame, List<PixelFrame>> one = f => new List<PixelFrame> { f };
+            var qt = new QuietTracker(150);
+            add("settle: first look is never quiet", false, qt.Feed("w", one(blank()), null, 0));
+            add("settle: not quiet before the spell is over", false, qt.Feed("w", one(blank()), null, 100));
+            add("settle: quiet after the spell", true, qt.Feed("w", one(blank()), null, 150));
+            add("settle: a small spinner restarts it", false, qt.Feed("w", one(spinA), null, 160));
+            add("settle: and counts from there", false, qt.Feed("w", one(spinA), null, 300));
+            add("settle: a new popup restarts it", false, qt.Feed("w|popup", new List<PixelFrame> { spinA, blank() }, null, 320));
+            add("settle: quiet with the popup open", true, qt.Feed("w|popup", new List<PixelFrame> { spinA, blank() }, null, 470));
+            add("settle: a blinking caret is ignored", true, qt.Feed("w|popup", new List<PixelFrame> { paint(spinA, 5, 5, 1, 3, 20), blank() }, caretRect, 480));
+            add("settle: longer pauses need a longer quiet spell", true, SettleQuietMs(300) == 150 && SettleQuietMs(900) == 300 && SettleQuietMs(2000) == 500);
+            // Slow UIA reads are remembered per window + title, then tried again.
+            var slow = new SlowReads(1000);
+            slow.Mark("1|a", 0);
+            add("slow read: skipped while remembered", true, slow.IsSlow("1|a", 999));
+            add("slow read: another title is measured", false, slow.IsSlow("1|b", 10));
+            add("slow read: tried again later", false, slow.IsSlow("1|a", 1000));
 
             PointerSelfTest(add);
             double lockUs = PointerOverheadUs();
@@ -4361,6 +4440,126 @@ namespace FastWinCua
             err["elapsed_ms"] = sw.ElapsedMilliseconds;
             err["captures"] = captures;
             return err;
+        }
+
+        // settle: win_act's delay_ms after a step that visibly worked. Returns as soon as nothing has moved for a
+        // quiet spell (longer for a longer pause), at the latest after max_ms. Stricter than wait_stable: ANY change
+        // but the caret counts, so a spinner keeps the pause running. It watches the window plus its process's windows
+        // above it (menus, dropdowns, dialogs). When it cannot see them it says watched:false and the caller sleeps on.
+        private const int SettlePollMs = 40;
+        private const int SettleMaxWindows = 4;
+
+        internal static int SettleQuietMs(int maxMs) { return Math.Max(150, Math.Min(500, maxMs / 3)); }
+
+        private sealed class QuietTracker
+        {
+            private readonly int _quietMs;
+            private List<PixelFrame> _anchor;
+            private string _state;
+            private long _since;
+            public QuietTracker(int quietMs) { _quietMs = quietMs; }
+            // One look at the windows: true once they have matched the first look of this quiet spell for quietMs.
+            public bool Feed(string state, List<PixelFrame> frames, Native.RECT? caret, long now)
+            {
+                bool same = _anchor != null && _state == state && _anchor.Count == frames.Count;
+                for (int i = 0; same && i < frames.Count; i++)
+                    same = DiffFrames(_anchor[i], frames[i], i == 0 ? caret : null).Changed == 0;
+                if (!same) { _anchor = frames; _state = state; _since = now; return false; }
+                return now - _since >= _quietMs;
+            }
+        }
+
+        // The window first, then its process's visible windows above it in z-order.
+        private static List<IntPtr> WindowAndPopups(IntPtr hwnd)
+        {
+            var list = new List<IntPtr> { hwnd };
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            Native.EnumWindows((h, l) =>
+            {
+                if (h == hwnd) return false;
+                uint p2;
+                Native.GetWindowThreadProcessId(h, out p2);
+                Native.RECT r;
+                if (p2 == pid && Native.IsWindowVisible(h) && !Native.IsCloaked(h) && Native.GetWindowRect(h, out r) &&
+                    r.Right > r.Left && r.Bottom > r.Top) list.Add(h);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        private static Dictionary<string, object> HandleSettle(Dictionary<string, object> p)
+        {
+            IntPtr hwnd = new IntPtr(GetLong(p, "hwnd", 0));
+            int maxMs = Math.Max(0, Math.Min(2000, GetInt(p, "max_ms", 0)));
+            var sw = Stopwatch.StartNew();
+            var tracker = new QuietTracker(SettleQuietMs(maxMs));
+            bool quiet = false, watched = true;
+            while (!quiet && sw.ElapsedMilliseconds < maxMs)
+            {
+                if (!Native.IsWindow(hwnd)) { watched = false; break; }
+                var windows = WindowAndPopups(hwnd);
+                if (windows.Count > SettleMaxWindows) { watched = false; break; }
+                var state = new StringBuilder(TitleOf(hwnd));
+                var frames = new List<PixelFrame>();
+                foreach (IntPtr h in windows)
+                {
+                    Native.RECT r;
+                    Native.GetWindowRect(h, out r);
+                    state.Append('|').Append(h.ToInt64()).Append(',').Append(r.Left).Append(',').Append(r.Top);
+                    var f = CaptureWithTimeout(h, (int)Math.Max(1, maxMs - sw.ElapsedMilliseconds));
+                    if (f == null) { watched = false; break; }
+                    frames.Add(f);
+                }
+                if (!watched) break;
+                quiet = tracker.Feed(state.ToString(), frames, CaretRectInWindow(hwnd), sw.ElapsedMilliseconds);
+                int left = maxMs - (int)sw.ElapsedMilliseconds;
+                if (!quiet && left > 0) Thread.Sleep(Math.Min(SettlePollMs, left));
+            }
+            return new Dictionary<string, object> { { "ok", true }, { "quiet", quiet }, { "watched", watched }, { "waited_ms", sw.ElapsedMilliseconds } };
+        }
+
+        // The pid of the Chromium browser running on this profile folder (0 = not running). Each one owns a hidden
+        // message window titled with its user-data-dir; that is how a second launch finds the first.
+        private static Dictionary<string, object> HandleBrowserPid(Dictionary<string, object> p)
+        {
+            string dir = GetStr(p, "user_data_dir", "");
+            if (dir.Length == 0) return Err("browser_pid requires user_data_dir");
+            IntPtr h = Native.FindWindowEx(Native.HWND_MESSAGE, IntPtr.Zero, "Chrome_MessageWindow", dir);
+            uint pid = 0;
+            if (h != IntPtr.Zero) Native.GetWindowThreadProcessId(h, out pid);
+            return new Dictionary<string, object> { { "ok", true }, { "pid", (int)pid } };
+        }
+
+        // How many tabs a browser window's own tab strip shows. Web pages are skipped (they can contain tabs too).
+        // Fails rather than guess: callers close a window only on a certain 1.
+        private static Dictionary<string, object> HandleBrowserTabs(Dictionary<string, object> p)
+        {
+            IntPtr hwnd = new IntPtr(GetLong(p, "hwnd", 0));
+            if (!Native.IsWindow(hwnd)) return Err("Invalid or closed hwnd");
+            var sw = Stopwatch.StartNew();
+            int tabs = 0, seen = 0;
+            bool complete = true;
+            Exception error;
+            bool ignored;
+            bool done = RunUia(() =>
+            {
+                var walker = TreeWalker.ControlViewWalker;
+                var todo = new Stack<AutomationElement>();
+                todo.Push(AutomationElement.FromHandle(hwnd));
+                while (todo.Count > 0)
+                {
+                    if (++seen > 1500 || sw.ElapsedMilliseconds > 1200) { complete = false; break; }
+                    var el = todo.Pop();
+                    var type = el.Current.ControlType;
+                    if (type == ControlType.Document) continue;
+                    if (type == ControlType.TabItem) { tabs++; continue; }
+                    for (var c = walker.GetFirstChild(el); c != null; c = walker.GetNextSibling(c)) todo.Push(c);
+                }
+                return true;
+            }, 1500, out ignored, out error);
+            if (!done || error != null || !complete || tabs == 0) return Err("could not count the tabs" + (error != null ? ": " + error.Message : ""));
+            return new Dictionary<string, object> { { "ok", true }, { "tabs", tabs } };
         }
 
         private static Dictionary<string, object> HandleLiveAction(

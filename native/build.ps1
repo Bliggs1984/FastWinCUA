@@ -41,6 +41,8 @@ $info = Join-Path $dir "BuildInfo.g.cs"
 
 if ($LASTEXITCODE -ne 0) { throw "csc compilation failed ($LASTEXITCODE)" }
 # Swap: a running exe can be renamed but not overwritten. Running workers keep the old image until respawn.
+# Images left by earlier swaps go once no worker runs them (Windows refuses to delete a running exe: kept for next time).
+Get-ChildItem $dir -Filter "fastwincua-win.old*.exe" | ForEach-Object { try { Remove-Item $_.FullName -Force -ErrorAction Stop } catch {} }
 $old = Join-Path $dir "fastwincua-win.old.exe"
 try { if (Test-Path $old) { Remove-Item $old -Force -ErrorAction Stop } } catch { $old = Join-Path $dir ("fastwincua-win.old-" + (Get-Date -Format "HHmmss") + ".exe") }
 if (Test-Path $final) { Rename-Item $final (Split-Path -Leaf $old) }
