@@ -823,7 +823,9 @@ async function handleFastWebOpen(args, meta, signal) {
     }
     phases.final_url_ms = Math.round(performance.now() - tFinal0);
     // The text came from the window's active tab. With a second tab it may be the user's page: do not return it.
-    if ((await countTabs(windowId)) !== 1) {
+    // Checked after every read whose text is returned (here, and after the extract_query read below).
+    const refuseIfShared = async () => {
+      if ((await countTabs(windowId)) === 1) return null;
       ownedEdgeWindows.delete(windowId);
       return {
         isError: true,
@@ -836,7 +838,9 @@ async function handleFastWebOpen(args, meta, signal) {
           phases_ms: phases,
         }) }],
       };
-    }
+    };
+    const shared = await refuseIfShared();
+    if (shared) return shared;
     if (finalUrl) recordVerifiedWebOrigin(finalUrl);
 
     const fgAfter = await fgAfterP;
@@ -910,6 +914,8 @@ async function handleFastWebOpen(args, meta, signal) {
         uiaTree = extractTextFromMcpResult(uiaRes).slice(0, 6000);
       }
       phases.uia_extract_ms = Math.round(performance.now() - tUia0);
+      const sharedSince = await refuseIfShared();
+      if (sharedSince) return sharedSince;
     }
 
     // 7. Page triage & optional ranking: FREE <1ms local by default; Jev strictly opt-in (`use_jev: true`).

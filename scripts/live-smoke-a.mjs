@@ -79,8 +79,8 @@ check("stand-in Edge is open with two tabs", Boolean(userWindow), { userWindow }
 // 2. Several opens in a row: each gets its own window, and the one before it is closed.
 let last = null;
 for (let i = 1; i <= 3; i++) {
-  r = await call("fast_web_open", { url: `https://example.com/?n=${i}` });
-  check(`fast_web_open #${i} reads the page, keeps focus`, r.ok && r.settled !== "timeout" && r.focus_changed !== true && /documentation examples/.test(r.text || "") && r.final_url === `https://example.com/?n=${i}`, { ms: r.elapsed_ms, settled: r.settled, focus_changed: r.focus_changed, focus_restored: r.focus_restored, close_prev_failed: r.close_prev_failed, err: r.error, phases: r.phases_ms });
+  r = await call("fast_web_open", { url: `https://example.com/?n=${i}`, ...(i === 3 ? { extract_query: "Learn more" } : {}) });
+  check(`fast_web_open #${i} reads the page, keeps focus`, r.ok && r.settled !== "timeout" && r.focus_changed !== true && /documentation examples/.test(r.text || "") && (i !== 3 || /Learn more/.test(r.uia_tree || "")) && r.final_url === `https://example.com/?n=${i}`, { ms: r.elapsed_ms, settled: r.settled, focus_changed: r.focus_changed, focus_restored: r.focus_restored, close_prev_failed: r.close_prev_failed, err: r.error, phases: r.phases_ms });
   if (r.ok) last = r.window_id;
 }
 

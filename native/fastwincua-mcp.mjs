@@ -461,26 +461,33 @@ export async function pauseAfter({ worker, sleep: wait, hwnd, result, delayMs, n
   return { delay: r2(now() - t0), delay_asked: asked };
 }
 
-// Why a call failed, for the perf log: the code and a short message of the innermost failure. Quoted text, queries,
-// links and paths are dropped, so nothing an agent typed or read is written to disk.
-export function failureReason(res) {
+// Why a call failed, for the perf log: fixed wording only, so nothing an agent typed or read is written to disk.
+// Messages carry their variable part (queries, labels, page text, paths, links) after the first colon, quote or
+// bracket, so the message is cut there; LOG_PHRASES are the constant parts worth keeping from beyond the cut.
+// web_eval errors are whatever the page's script threw: only the error type is kept.
+const LOG_PHRASES = /still changing|did not appear within|was not found on PATH|is not connected|browser error page|page shows an error|same document|file not found|not a file|not an absolute path|outside the upload folders|moved focus elsewhere|did not focus it|disappeared when it was clicked|not responding|is not the window you opened|was not opened by this agent/;
+const logWord = (s) => (typeof s === "string" && /^[a-z][a-z0-9_]{0,39}$/i.test(s) ? s : undefined);
+export function failureReason(res, tool) {
   if (!res || res.ok !== false) return {};
   const inner = Array.isArray(res.results) ? res.results.at(-1) : null;
-  const nested = inner?.result?.ok === false ? failureReason(inner.result) : null; // run_batch
-  const step = inner?.ok === false && inner.action ? inner.action : undefined;
-  const error = String(res.error || "")
-    .replace(/((?:query|title|text|label)[^:]{0,20}:).*$/is, "$1 …")
-    .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, "…")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
-    .replace(/\b[a-z]:[\\/].*$/i, "<path>")
-    .replace(/\s+/g, " ")
-    .slice(0, 160);
+  const code = logWord(res.code);
+  if (inner?.result?.ok === false) { // run_batch: the call that failed
+    return { ...(code ? { code } : {}), failed_tool: logWord(inner.tool), ...failureReason(inner.result, inner.tool) };
+  }
+  const full = String(res.error || "");
+  let error;
+  if (tool === "web_eval") error = /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)?Error\b/.exec(full)?.[0] || "script error";
+  else {
+    const head = full.split(/[:"'`([{<\r\n]|covered by/, 1)[0].trim().slice(0, 120);
+    const phrase = LOG_PHRASES.exec(full.slice(head.length))?.[0];
+    error = [head, phrase].filter(Boolean).join(" … ");
+  }
+  const step = inner?.ok === false ? logWord(inner.action) : undefined;
   return {
-    ...(res.code ? { code: res.code } : {}),
+    ...(code ? { code } : {}),
     ...(error ? { error } : {}),
-    ...(res.failed_step ? { failed_step: res.failed_step } : {}),
+    ...(Number.isInteger(res.failed_step) ? { failed_step: res.failed_step } : {}),
     ...(step ? { action: step } : {}),
-    ...(nested ? { failed_tool: inner.tool, ...nested } : {}),
   };
 }
 
@@ -880,7 +887,7 @@ async function handleToolCall(msg) {
     const { cleaned, images } = extractImages(name, res);
     const text = JSON.stringify(cleaned);
     const steps = collectTiming(name, res);
-    logPerf({ tool: name, ok: !isErr, ms: Math.round(performance.now() - t0), resBytes: Buffer.byteLength(text, "utf8"), images: images.length || undefined, ...failureReason(res), ...(steps ? { steps } : {}) });
+    logPerf({ tool: name, ok: !isErr, ms: Math.round(performance.now() - t0), resBytes: Buffer.byteLength(text, "utf8"), images: images.length || undefined, ...failureReason(res, name), ...(steps ? { steps } : {}) });
 
     send({
       jsonrpc: "2.0",
@@ -892,7 +899,7 @@ async function handleToolCall(msg) {
     });
   } catch (err) {
     if (msg.id !== undefined) cancelledIds.delete(msg.id);
-    logPerf({ tool: name, ms: Math.round(performance.now() - t0), ok: false, ...failureReason({ ok: false, error: err.message }) });
+    logPerf({ tool: name, ms: Math.round(performance.now() - t0), ok: false, ...failureReason({ ok: false, error: err.message }, name) });
     send({
       jsonrpc: "2.0",
       id: msg.id,
