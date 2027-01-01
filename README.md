@@ -160,3 +160,7 @@ The live tests open windows on your screen, so run them when you are not using t
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Author
+
+Made by [Brett Blignaut](https://brettblignaut.com), a video editor and motion designer in Sydney. See [his other tools](https://brettblignaut.com/ai-work).
